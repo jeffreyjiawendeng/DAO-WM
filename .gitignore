@@ -234,6 +234,7 @@ figures/
 tables/
 logs/
 warp_cache/
+.unity_work_root.sh
 *.pt
 *.pth
 *.safetensors

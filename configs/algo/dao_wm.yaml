@@ -1,4 +1,5 @@
 name: dao_wm
+tag: dao_wm
 
 world_model:
   hidden_dim: 1024
