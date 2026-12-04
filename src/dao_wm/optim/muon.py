@@ -176,7 +176,7 @@ class HybridMuonAdamW(Optimizer):
                     bc2 = 1.0 - (beta2**step_t).to(p.dtype)
                     step_size = eff_lr / bc1
                     denom = (exp_avg_sq / bc2).sqrt().add_(eps)
-                    p.addcdiv_(exp_avg, denom, value=-step_size)
+                    p.sub_(step_size * (exp_avg / denom))
 
 
 def build_hybrid_optimizer(

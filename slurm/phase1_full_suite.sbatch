@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=daowm_full_suite
-#SBATCH --partition=gpu
+#SBATCH --partition=gpu-preempt-highvram
 #SBATCH --constraint="[a100|h100|l40s]"
 #SBATCH --nodes=1
 #SBATCH --ntasks=1

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=daowm_p0_mvp
-#SBATCH --partition=gpu
-#SBATCH --constraint="[a100|l40s]"
+#SBATCH --partition=gpu-preempt-highvram
+#SBATCH --constraint="[a100|h100|l40s]"
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8

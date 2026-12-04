@@ -351,12 +351,18 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
             obs = next_obs
 
         if use_cuda_graph and iteration == 10:
-            # Prime parameter gradient buffers once before capturing static CUDA graph.
-            _learner_step()
+            # Warm up cuBLAS and custom autograd workspaces on a non-default stream before capture.
+            warmup_stream = torch.cuda.Stream()
+            warmup_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(warmup_stream):
+                for _ in range(2):
+                    _learner_step()
+            torch.cuda.current_stream().wait_stream(warmup_stream)
             torch.cuda.synchronize()
             captured_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(captured_graph):
+            with torch.cuda.graph(captured_graph, stream=warmup_stream):
                 _learner_step()
+            torch.cuda.synchronize()
         elif captured_graph is not None:
             captured_graph.replay()
         else:

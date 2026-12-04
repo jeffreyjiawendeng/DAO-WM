@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor
 
 from dao_wm.envs.fr3_kinodynamics import normalize_quaternion
 from dao_wm.envs.mjwarp_env import EnvConfig, MJWarpBallisticEnv
-from dao_wm.models.actor_critic import ResidualBallisticActor
-from dao_wm.models.world_model import DifferentiableWorldModel
-from dao_wm.optim.muon import build_hybrid_optimizer
+
+if TYPE_CHECKING:
+    from dao_wm.models.actor_critic import ResidualBallisticActor
+    from dao_wm.models.world_model import DifferentiableWorldModel
 
 try:
     import isaaclab.sim as sim_utils  # type: ignore[import-not-found]
@@ -182,6 +183,8 @@ def evaluate_and_adapt_sim2sim(
     zs_err_cm = float(info["landing_error_cm"].mean().item())
 
     # 2. Online world-model adaptation on target-simulator transitions.
+    from dao_wm.optim.muon import build_hybrid_optimizer
+
     world_model.train()
     wm_opt = build_hybrid_optimizer(world_model, use_muon=True, muon_lr=2e-4, device=dev)
 
