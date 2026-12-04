@@ -163,6 +163,7 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
         critic.parameters(),
         lr=float(opt_cfg["adamw_lr"]),
         weight_decay=float(opt_cfg["weight_decay"]),
+        capturable=(dev.type == "cuda"),
     )
 
     replay = SequenceReplayBuffer(

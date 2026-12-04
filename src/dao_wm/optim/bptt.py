@@ -219,9 +219,10 @@ def compute_imagined_bptt_losses(
     if goal.shape[-1] >= 6:
         plane_normal = goal[:, 3:6]
     else:
-        plane_normal = torch.tensor(
-            [0.0, 0.0, 1.0], device=goal.device, dtype=goal.dtype
-        ).expand_as(target_xyz)
+        plane_normal = torch.cat(
+            [torch.zeros_like(target_xyz[:, :2]), torch.ones_like(target_xyz[:, 2:3])],
+            dim=-1,
+        )
 
     # Soft attention weight peaking as projectile crosses the target plane.
     plane_dist = torch.abs(
@@ -242,7 +243,13 @@ def compute_imagined_bptt_losses(
         attn_weights * orient_step_err, dim=1
     )
 
-    dq_max = torch.as_tensor(FR3_DQ_MAX, device=arm_dq.device, dtype=arm_dq.dtype)
+    dq_max = torch.cat(
+        [
+            torch.full_like(arm_dq[..., :4], FR3_DQ_MAX[0]),
+            torch.full_like(arm_dq[..., 4:7], FR3_DQ_MAX[4]),
+        ],
+        dim=-1,
+    )
     vel_excess = torch.relu(torch.abs(arm_dq) - cfg.vel_limit_margin * dq_max)
     vel_reg_step = cfg.vel_reg_weight * torch.sum(vel_excess * vel_excess, dim=-1)
     smooth_reg_step = cfg.action_smooth_weight * torch.sum(pred_diffs * pred_diffs, dim=-1)
