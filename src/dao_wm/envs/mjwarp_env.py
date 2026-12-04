@@ -237,6 +237,9 @@ class MJWarpBallisticEnv:
         self.proj_body_id = int(
             mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "projectile")
         )
+        self.payload_core_body_id = int(
+            mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "payload_core")
+        )
         self.grasp_site_id = int(
             mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_SITE, "grasp_center")
         )
@@ -279,6 +282,8 @@ class MJWarpBallisticEnv:
         self.obj_mass_kg = torch.full((n,), self.cfg.nominal_mass_kg, device=dev)
         self.obj_drag_coeff = torch.full((n,), self.cfg.nominal_drag_coeff, device=dev)
         self.target_xyz = torch.zeros((n, 3), device=dev, dtype=torch.float32)
+        self.target_quat = torch.zeros((n, 4), device=dev, dtype=torch.float32)
+        self.target_quat[:, 0] = 1.0
         self.target_normal = torch.zeros((n, 3), device=dev, dtype=torch.float32)
         self.crossing_xyz = torch.zeros((n, 3), device=dev, dtype=torch.float32)
         self.pitch_err_deg = torch.zeros(n, device=dev, dtype=torch.float32)
@@ -371,7 +376,18 @@ class MJWarpBallisticEnv:
             low=low_j, high=high_j + 1, size=(m,), generator=self.rng_cpu, dtype=torch.int32
         ).to(self.device)
 
+        targ_quat = torch.stack(
+            [
+                torch.cos(0.5 * azimuth),
+                torch.zeros_like(azimuth),
+                torch.zeros_like(azimuth),
+                torch.sin(0.5 * azimuth),
+            ],
+            dim=-1,
+        ).to(self.device)
+
         self.target_xyz[env_ids] = targ_xyz
+        self.target_quat[env_ids] = targ_quat
         self.target_normal[env_ids] = targ_norm
         self.obj_mass_kg[env_ids] = mass_vals.to(self.device)
         self.obj_drag_coeff[env_ids] = drag_vals.to(self.device)
@@ -441,10 +457,15 @@ class MJWarpBallisticEnv:
                 mocap_pos_t[env_ids, self.target_mocap_id] = self.target_xyz[env_ids].to(
                     mocap_pos_t.dtype
                 )
+                mocap_quat_t = wp.to_torch(self.mjw_data.mocap_quat)
+                mocap_quat_t[env_ids, self.target_mocap_id] = self.target_quat[env_ids].to(
+                    mocap_quat_t.dtype
+                )
             mjwarp.forward(self.mjw_model, self.mjw_data)
         else:
             env_ids_cpu = env_ids.cpu().numpy()
             targ_cpu = self.target_xyz[env_ids].cpu().numpy()
+            tquat_cpu = self.target_quat[env_ids].cpu().numpy()
             for k, wid in enumerate(env_ids_cpu):
                 d = self.cpu_datas[int(wid)]
                 mujoco.mj_resetData(self.mj_model, d)
@@ -458,6 +479,7 @@ class MJWarpBallisticEnv:
                 d.qvel[:] = 0.0
                 if self.mj_model.nmocap > self.target_mocap_id:
                     d.mocap_pos[self.target_mocap_id] = targ_cpu[k]
+                    d.mocap_quat[self.target_mocap_id] = tquat_cpu[k]
                 mujoco.mj_forward(self.mj_model, d)
 
         state = self._extract_state()
@@ -697,7 +719,14 @@ class MJWarpBallisticEnv:
             area = math.pi * (self.cfg.projectile_radius_m**2)
 
             for i, d in enumerate(self.cpu_datas):
-                self.mj_model.body_mass[self.proj_body_id] = float(mass_np[i])
+                if self.payload_core_body_id >= 0:
+                    shell_m = 0.05
+                    self.mj_model.body_mass[self.proj_body_id] = shell_m
+                    self.mj_model.body_mass[self.payload_core_body_id] = max(
+                        0.02, float(mass_np[i]) - shell_m
+                    )
+                else:
+                    self.mj_model.body_mass[self.proj_body_id] = float(mass_np[i])
                 d.ctrl[0:7] = tau_np[i]
                 d.ctrl[7] = f_np[i]
                 d.ctrl[8] = f_np[i]
