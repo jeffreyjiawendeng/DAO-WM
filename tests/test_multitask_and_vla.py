@@ -131,3 +131,29 @@ def test_dynamic_vla_chunk_policy_async_delay() -> None:
     stacked = torch.stack(out_steps, dim=1)
     assert stacked.shape == (2, 20, 8)
     assert torch.all(stacked >= -1.0) and torch.all(stacked <= 1.0)
+
+
+def test_isaac_sim2sim_wrapper_and_online_adaptation() -> None:
+    """Verify IsaacBallisticEnv parity API and online world-model sim-to-sim adaptation."""
+    from dao_wm.envs.isaac_env import IsaacBallisticEnv, evaluate_and_adapt_sim2sim
+    from dao_wm.envs.mjwarp_env import EnvConfig
+    from dao_wm.models.actor_critic import ResidualBallisticActor
+
+    seed_everything(777)
+    isaac_env = IsaacBallisticEnv(
+        EnvConfig(num_envs=4, episode_steps=12, device="cpu", seed=11),
+        headless=True,
+        allow_surrogate_fallback=True,
+    )
+    wm = DifferentiableWorldModel(hidden_dim=64, num_blocks=2)
+    actor = ResidualBallisticActor(hidden_dims=(64, 64))
+
+    stats = evaluate_and_adapt_sim2sim(
+        isaac_env=isaac_env,
+        world_model=wm,
+        actor=actor,
+        adaptation_steps=4,
+    )
+    assert 0.0 <= stats["zero_shot_success_rate"] <= 1.0
+    assert stats["zero_shot_landing_err_cm"] >= 0.0
+    assert stats["adapted_wm_loss"] >= 0.0

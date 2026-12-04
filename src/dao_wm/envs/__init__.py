@@ -20,6 +20,8 @@ from dao_wm.envs.fr3_kinodynamics import (
     raw_action_to_targets,
     squash_raw_action,
 )
+from dao_wm.envs.isaac_env import IsaacBallisticEnv, evaluate_and_adapt_sim2sim
+from dao_wm.envs.mjwarp_env import EnvConfig, MJWarpBallisticEnv, env_config_from_dict
 
 __all__ = [
     "CONTROL_DT_SEC",
@@ -40,4 +42,9 @@ __all__ = [
     "raw_action_to_targets",
     "compute_pd_torques",
     "normalize_quaternion",
+    "EnvConfig",
+    "env_config_from_dict",
+    "MJWarpBallisticEnv",
+    "IsaacBallisticEnv",
+    "evaluate_and_adapt_sim2sim",
 ]
