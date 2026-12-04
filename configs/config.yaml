@@ -1,0 +1,17 @@
+defaults:
+  - env: sphere_hoop
+  - algo: dao_wm
+  - cluster: local_5090
+  - _self_
+
+seed: 42
+simulator: mjwarp
+headless: true
+max_iterations: null
+max_gpu_hours: 1.5
+output_dir: outputs/${algo.name}_${env.name}_seed${seed}
+raw_log_dir: raw_data
+log_interval: 25
+checkpoint_interval: 200
+eval_episodes: 500
+perturbation_suite: false

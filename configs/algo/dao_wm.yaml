@@ -1,0 +1,44 @@
+name: dao_wm
+
+world_model:
+  hidden_dim: 1024
+  num_blocks: 3
+  semi_implicit: true
+  rollout_loss_steps: 8
+  decay_lambda: 0.95
+  vel_loss_weight: 2.0
+  batches_per_iter: 5
+  batch_size: 512
+
+policy:
+  actor_dims: [1024, 512, 256]
+  critic_dims: [512, 256, 128]
+  ema_tau: 0.995
+  imagination_horizon: 32
+  imagination_batch_size: 2048
+  crossing_softmax_beta: 25.0
+  huber_delta: 0.05
+  vel_limit_margin: 0.95
+  vel_reg_weight: 0.02
+  action_smooth_weight: 0.005
+  orientation_loss_weight: 0.25
+  discount_gamma: 0.99
+  td_lambda: 0.95
+
+optim:
+  use_muon: true
+  muon_lr: 4.0e-4
+  muon_momentum: 0.95
+  newton_schulz_steps: 5
+  adamw_lr: 3.0e-4
+  weight_decay: 1.0e-4
+  cotangent_clip_kappa: 3.0
+  high_lr_multiplier: 4.0
+  decay_trigger_sr: 0.75
+  decay_trigger_iter: 1400
+  decay_span_iters: 300
+
+context:
+  use_context: true
+  use_heft_history: true
+  heft_steps: 5

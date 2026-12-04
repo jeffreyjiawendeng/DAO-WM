@@ -153,11 +153,12 @@ activemq-data/
 .env
 .envrc
 .venv
-env/
-venv/
-ENV/
+/env/
+/venv/
+/ENV/
 env.bak/
 venv.bak/
+!configs/env/
 
 # Conda environments
 conda-meta/
@@ -221,3 +222,23 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# DAO-WM workspace and generated artifacts
+.agents/
+outputs/
+raw_data/
+checkpoints/
+wandb/
+media/
+figures/
+tables/
+logs/
+warp_cache/
+*.pt
+*.pth
+*.safetensors
+*.npz
+*.parquet
+*.mp4
+*.sif
+

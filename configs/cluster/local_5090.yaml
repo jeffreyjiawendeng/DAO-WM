@@ -1,0 +1,7 @@
+name: local_5090
+device: cuda
+num_envs: 512
+num_gpus: 1
+replay_capacity_steps: 500
+cuda_graph: false
+compile_kernels: true

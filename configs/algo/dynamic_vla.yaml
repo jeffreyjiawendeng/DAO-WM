@@ -1,0 +1,19 @@
+name: dynamic_vla
+
+vla:
+  vision_backbone: fastvit_sa12
+  language_backbone: HuggingFaceTB/SmolLM2-360M
+  language_layers: 16
+  image_size: 384
+  proprio_proj_dim: 32
+  goal_dim: 6
+  context_dim: 8
+  heft_steps: 5
+
+chunk_policy:
+  chunk_horizon: 16
+  inference_delay_steps: 4
+  demo_trajectories: 50000
+  bc_lr: 2.0e-4
+  dagger_lr: 5.0e-5
+  batch_size: 256

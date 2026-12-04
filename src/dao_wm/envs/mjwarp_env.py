@@ -1,0 +1,863 @@
+"""Batched MuJoCo Warp and CPU MuJoCo ballistic manipulation environments."""
+
+from __future__ import annotations
+
+import math
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import mujoco
+import numpy as np
+import torch
+from torch import Tensor
+
+from dao_wm.envs.fr3_kinodynamics import (
+    CONTROL_DT_SEC,
+    FR3_KD,
+    FR3_KP,
+    FR3_Q_HOME,
+    FR3_TAU_MAX,
+    PHYSICS_SUBSTEPS,
+    action_to_targets,
+    compute_pd_torques,
+    normalize_quaternion,
+)
+
+try:
+    import mujoco_warp as mjwarp  # type: ignore[import-not-found]
+    import warp as wp  # type: ignore[import-not-found]
+
+    HAS_MJWARP = True
+except ImportError:
+    mjwarp = None
+    wp = None
+    HAS_MJWARP = False
+
+
+@dataclass
+class EnvConfig:
+    """Configuration container for FR3 ballistic manipulation tasks."""
+
+    name: str = "sphere_hoop"
+    scene_xml: str = "assets/franka_fr3/scene_sphere_hoop.xml"
+    num_envs: int = 64
+    device: str = "cpu"
+    control_dt: float = CONTROL_DT_SEC
+    substeps: int = PHYSICS_SUBSTEPS
+    episode_steps: int = 60
+    goal_dim: int = 3
+    context_dim: int = 3
+    residual_scale_rad: float = 1.25
+    nominal_mass_kg: float = 0.15
+    mass_range_kg: tuple[float, float] = (0.10, 0.20)
+    nominal_drag_coeff: float = 0.47
+    drag_scale_range: tuple[float, float] = (0.85, 1.15)
+    projectile_radius_m: float = 0.035
+    hoop_radius_m: float = 0.20
+    slot_height_m: float = 0.10
+    slot_width_m: float = 0.40
+    max_roll_deg: float = 12.0
+    bin_size_m: tuple[float, float, float] = (0.30, 0.30, 0.15)
+    rho_range_m: tuple[float, float] = (1.20, 2.20)
+    azimuth_range_rad: tuple[float, float] = (-0.52, 0.52)
+    z_range_m: tuple[float, float] = (0.30, 0.80)
+    release_jitter_substeps: tuple[int, int] = (0, 2)
+    perturbation_condition: str = "nominal"
+    seed: int = 42
+
+
+def env_config_from_dict(
+    env_cfg: Any,
+    num_envs: int = 64,
+    device: str = "cpu",
+    seed: int = 42,
+    condition: str = "nominal",
+) -> EnvConfig:
+    """Construct an EnvConfig from a nested dictionary or Hydra config node.
+
+    Args:
+        env_cfg: Mapping or attribute container holding task parameters.
+        num_envs: Number of parallel simulation worlds.
+        device: Target PyTorch device string ("cpu" or "cuda").
+        seed: Base deterministic integer seed.
+        condition: Physical evaluation condition ("nominal", "mass_plus_30",
+            "mass_minus_30", "drag_plus_30", or "ood_combined").
+
+    Returns:
+        Populated EnvConfig dataclass instance.
+    """
+
+    def _get(obj: Any, key: str, default: Any) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    proj = _get(env_cfg, "projectile", {})
+    targ = _get(env_cfg, "target", {})
+
+    mass_rng = tuple(float(x) for x in _get(proj, "mass_range_kg", (0.10, 0.20)))
+    drag_rng = tuple(float(x) for x in _get(proj, "drag_scale_range", (0.85, 1.15)))
+    rho_rng = tuple(float(x) for x in _get(targ, "rho_range_m", (1.20, 2.20)))
+    az_rng = tuple(float(x) for x in _get(targ, "azimuth_range_rad", (-0.52, 0.52)))
+    z_rng = tuple(float(x) for x in _get(targ, "z_range_m", (0.30, 0.80)))
+    jitter_rng = tuple(int(x) for x in _get(proj, "release_jitter_substeps", (0, 2)))
+    bin_sz = tuple(float(x) for x in _get(targ, "bin_size_m", (0.30, 0.30, 0.15)))
+
+    return EnvConfig(
+        name=str(_get(env_cfg, "name", "sphere_hoop")),
+        scene_xml=str(_get(env_cfg, "scene_xml", "assets/franka_fr3/scene_sphere_hoop.xml")),
+        num_envs=int(num_envs),
+        device=str(device),
+        control_dt=float(_get(env_cfg, "control_dt", CONTROL_DT_SEC)),
+        substeps=int(_get(env_cfg, "substeps", PHYSICS_SUBSTEPS)),
+        episode_steps=int(_get(env_cfg, "episode_steps", 60)),
+        goal_dim=int(_get(env_cfg, "goal_dim", 3)),
+        context_dim=int(_get(env_cfg, "context_dim", 3)),
+        residual_scale_rad=float(_get(env_cfg, "residual_scale_rad", 1.25)),
+        nominal_mass_kg=float(_get(proj, "nominal_mass_kg", 0.15)),
+        mass_range_kg=(mass_rng[0], mass_rng[1]),
+        nominal_drag_coeff=float(_get(proj, "nominal_drag_coeff", 0.47)),
+        drag_scale_range=(drag_rng[0], drag_rng[1]),
+        projectile_radius_m=float(_get(proj, "radius_m", 0.035)),
+        hoop_radius_m=float(_get(targ, "hoop_radius_m", 0.20)),
+        slot_height_m=float(_get(targ, "slot_height_m", 0.10)),
+        slot_width_m=float(_get(targ, "slot_width_m", 0.40)),
+        max_roll_deg=float(_get(targ, "max_roll_deg", 12.0)),
+        bin_size_m=(bin_sz[0], bin_sz[1], bin_sz[2]),
+        rho_range_m=(rho_rng[0], rho_rng[1]),
+        azimuth_range_rad=(az_rng[0], az_rng[1]),
+        z_range_m=(z_rng[0], z_rng[1]),
+        release_jitter_substeps=(jitter_rng[0], jitter_rng[1]),
+        perturbation_condition=str(condition),
+        seed=int(seed),
+    )
+
+
+def resolve_asset_path(relative_or_abs_path: str) -> Path:
+    """Resolve an MJCF asset path dynamically against environment or repository root.
+
+    Args:
+        relative_or_abs_path: Relative asset path or absolute filesystem path.
+
+    Returns:
+        Resolved absolute Path to the MJCF file.
+    """
+    candidate = Path(relative_or_abs_path)
+    if candidate.is_absolute():
+        return candidate
+
+    env_root = os.environ.get("DAO_WM_ROOT")
+    if env_root:
+        env_candidate = Path(env_root) / candidate
+        if env_candidate.exists():
+            return env_candidate.resolve()
+
+    cwd_candidate = Path.cwd() / candidate
+    if cwd_candidate.exists():
+        return cwd_candidate.resolve()
+
+    repo_root = Path(__file__).resolve().parents[3]
+    return (repo_root / candidate).resolve()
+
+
+class MJWarpBallisticEnv:
+    """Batched FR3 ballistic manipulation environment backed by MuJoCo Warp or CPU MuJoCo.
+
+    Exposes zero-copy GPU tensors when running on CUDA with mujoco_warp installed,
+    and falls back transparently to vectorized CPU MuJoCo instances with identical
+    29-D state tensors and 8-D action semantics when running on CPU.
+    """
+
+    STATE_DIM: int = 29
+    ACTION_DIM: int = 8
+
+    def __init__(self, cfg: EnvConfig) -> None:
+        """Initialize batched simulation worlds, kinodynamic buffers, and RNG state.
+
+        Args:
+            cfg: Validated environment configuration dataclass.
+        """
+        self.cfg = cfg
+        self.num_envs = cfg.num_envs
+        self.device = torch.device(
+            cfg.device if (cfg.device == "cpu" or torch.cuda.is_available()) else "cpu"
+        )
+        self.use_mjwarp = bool(HAS_MJWARP and self.device.type == "cuda")
+
+        xml_path = resolve_asset_path(cfg.scene_xml)
+        if not xml_path.exists():
+            raise FileNotFoundError(f"MJCF scene file not found: {xml_path}")
+        self.xml_path = xml_path
+
+        self.mj_model = mujoco.MjModel.from_xml_path(str(xml_path))
+        self.mj_model.opt.timestep = cfg.control_dt / float(cfg.substeps)
+
+        self._resolve_model_indices()
+        self._init_rng(cfg.seed)
+        self._allocate_buffers()
+        self._init_sim_backend()
+        self.reset()
+
+    def _resolve_model_indices(self) -> None:
+        """Look up joint, body, site, and mocap addresses in the compiled MjModel."""
+        self.arm_qpos_idx = np.array(
+            [
+                self.mj_model.jnt_qposadr[
+                    mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"fr3_joint{i}")
+                ]
+                for i in range(1, 8)
+            ],
+            dtype=np.int64,
+        )
+        self.arm_qvel_idx = np.array(
+            [
+                self.mj_model.jnt_dofadr[
+                    mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"fr3_joint{i}")
+                ]
+                for i in range(1, 8)
+            ],
+            dtype=np.int64,
+        )
+        f1_jnt = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, "fr3_finger_joint1")
+        f2_jnt = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, "fr3_finger_joint2")
+        self.finger_qpos_idx = np.array(
+            [self.mj_model.jnt_qposadr[f1_jnt], self.mj_model.jnt_qposadr[f2_jnt]],
+            dtype=np.int64,
+        )
+        self.finger_qvel_idx = np.array(
+            [self.mj_model.jnt_dofadr[f1_jnt], self.mj_model.jnt_dofadr[f2_jnt]],
+            dtype=np.int64,
+        )
+
+        proj_jnt = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, "projectile_joint")
+        self.proj_qpos_adr = int(self.mj_model.jnt_qposadr[proj_jnt])
+        self.proj_qvel_adr = int(self.mj_model.jnt_dofadr[proj_jnt])
+        self.proj_body_id = int(
+            mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "projectile")
+        )
+        self.grasp_site_id = int(
+            mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_SITE, "grasp_center")
+        )
+
+        target_body_name = {
+            "sphere_hoop": "target_hoop",
+            "disc_slot": "target_slot",
+            "box_bin": "target_bin",
+        }.get(self.cfg.name, "target_hoop")
+        target_body_id = mujoco.mj_name2id(
+            self.mj_model, mujoco.mjtObj.mjOBJ_BODY, target_body_name
+        )
+        self.target_mocap_id = (
+            int(self.mj_model.body_mocapid[target_body_id]) if target_body_id >= 0 else 0
+        )
+
+        # Compute nominal home grasp site Cartesian position using a scratch MjData.
+        scratch_data = mujoco.MjData(self.mj_model)
+        scratch_data.qpos[self.arm_qpos_idx] = np.array(FR3_Q_HOME, dtype=np.float64)
+        mujoco.mj_forward(self.mj_model, scratch_data)
+        self.home_grasp_pos = scratch_data.site_xpos[self.grasp_site_id].copy()
+
+    def _init_rng(self, seed: int) -> None:
+        """Initialize deterministic PyTorch and NumPy random number generators."""
+        self.rng_cpu = torch.Generator(device="cpu")
+        self.rng_cpu.manual_seed(seed)
+        self.np_rng = np.random.default_rng(seed)
+
+    def _allocate_buffers(self) -> None:
+        """Pre-allocate persistent per-world episode tracking tensors."""
+        n = self.num_envs
+        dev = self.device
+
+        self.step_count = torch.zeros(n, device=dev, dtype=torch.int32)
+        self.release_delay_substeps = torch.zeros(n, device=dev, dtype=torch.int32)
+        self.opening_substep_counter = torch.zeros(n, device=dev, dtype=torch.int32)
+        self.is_released = torch.zeros(n, device=dev, dtype=torch.bool)
+        self.has_crossed = torch.zeros(n, device=dev, dtype=torch.bool)
+
+        self.obj_mass_kg = torch.full((n,), self.cfg.nominal_mass_kg, device=dev)
+        self.obj_drag_coeff = torch.full((n,), self.cfg.nominal_drag_coeff, device=dev)
+        self.target_xyz = torch.zeros((n, 3), device=dev, dtype=torch.float32)
+        self.target_normal = torch.zeros((n, 3), device=dev, dtype=torch.float32)
+        self.crossing_xyz = torch.zeros((n, 3), device=dev, dtype=torch.float32)
+        self.pitch_err_deg = torch.zeros(n, device=dev, dtype=torch.float32)
+        self.release_speed_ms = torch.zeros(n, device=dev, dtype=torch.float32)
+        self.peak_torque_ratio = torch.zeros(n, device=dev, dtype=torch.float32)
+        self.prev_obj_pos = torch.zeros((n, 3), device=dev, dtype=torch.float32)
+        self.prev_action = torch.zeros((n, self.ACTION_DIM), device=dev, dtype=torch.float32)
+
+        self.heft_q_hist = torch.zeros((n, 5, 7), device=dev, dtype=torch.float32)
+        self.heft_dq_hist = torch.zeros((n, 5, 7), device=dev, dtype=torch.float32)
+        self.heft_tau_hist = torch.zeros((n, 5, 7), device=dev, dtype=torch.float32)
+
+        self.kp_tensor = torch.tensor(FR3_KP, device=dev, dtype=torch.float32)
+        self.kd_tensor = torch.tensor(FR3_KD, device=dev, dtype=torch.float32)
+        self.tau_max_tensor = torch.tensor(FR3_TAU_MAX, device=dev, dtype=torch.float32)
+
+    def _init_sim_backend(self) -> None:
+        """Initialize either GPU mujoco_warp arrays or CPU MjData instances."""
+        if self.use_mjwarp:
+            wp.init()
+            self.mjw_model = mjwarp.put_model(self.mj_model)
+            self.mjw_data = mjwarp.make_data(self.mj_model, nworld=self.num_envs)
+            self.cpu_datas: list[mujoco.MjData] = []
+        else:
+            self.mjw_model = None
+            self.mjw_data = None
+            self.cpu_datas = [mujoco.MjData(self.mj_model) for _ in range(self.num_envs)]
+
+    def _sample_episode_parameters(self, env_ids: Tensor) -> None:
+        """Sample target coordinates, projectile mass/drag, and release jitter for worlds.
+
+        Args:
+            env_ids: 1D int64 tensor of world indices to randomize, shape (M,).
+        """
+        m = int(env_ids.numel())
+        if m == 0:
+            return
+
+        u_rho = torch.rand(m, generator=self.rng_cpu)
+        u_az = torch.rand(m, generator=self.rng_cpu)
+        u_z = torch.rand(m, generator=self.rng_cpu)
+
+        rho = self.cfg.rho_range_m[0] + u_rho * (self.cfg.rho_range_m[1] - self.cfg.rho_range_m[0])
+        azimuth = self.cfg.azimuth_range_rad[0] + u_az * (
+            self.cfg.azimuth_range_rad[1] - self.cfg.azimuth_range_rad[0]
+        )
+        z_targ = self.cfg.z_range_m[0] + u_z * (self.cfg.z_range_m[1] - self.cfg.z_range_m[0])
+
+        targ_xyz = torch.stack(
+            [rho * torch.cos(azimuth), rho * torch.sin(azimuth), z_targ], dim=-1
+        ).to(self.device)
+
+        if self.cfg.name == "disc_slot":
+            targ_norm = torch.stack(
+                [-torch.cos(azimuth), -torch.sin(azimuth), torch.zeros_like(azimuth)], dim=-1
+            ).to(self.device)
+        else:
+            targ_norm = torch.tensor([0.0, 0.0, 1.0], device=self.device).expand(m, 3).clone()
+
+        cond = self.cfg.perturbation_condition
+        u_mass = torch.rand(m, generator=self.rng_cpu)
+        u_drag = torch.rand(m, generator=self.rng_cpu)
+        base_mass = self.cfg.mass_range_kg[0] + u_mass * (
+            self.cfg.mass_range_kg[1] - self.cfg.mass_range_kg[0]
+        )
+        base_drag = self.cfg.nominal_drag_coeff * (
+            self.cfg.drag_scale_range[0]
+            + u_drag * (self.cfg.drag_scale_range[1] - self.cfg.drag_scale_range[0])
+        )
+
+        if cond == "mass_plus_30":
+            mass_vals = torch.full((m,), self.cfg.nominal_mass_kg * 1.30)
+            drag_vals = base_drag
+        elif cond == "mass_minus_30":
+            mass_vals = torch.full((m,), self.cfg.nominal_mass_kg * 0.70)
+            drag_vals = base_drag
+        elif cond == "drag_plus_30":
+            mass_vals = base_mass
+            drag_vals = torch.full((m,), self.cfg.nominal_drag_coeff * 1.30)
+        elif cond == "ood_combined":
+            sign = torch.where(torch.rand(m, generator=self.rng_cpu) > 0.5, 1.30, 0.70)
+            mass_vals = self.cfg.nominal_mass_kg * sign
+            drag_vals = self.cfg.nominal_drag_coeff * 1.30
+        else:
+            mass_vals = base_mass
+            drag_vals = base_drag
+
+        low_j, high_j = self.cfg.release_jitter_substeps
+        jitter = torch.randint(
+            low=low_j, high=high_j + 1, size=(m,), generator=self.rng_cpu, dtype=torch.int32
+        ).to(self.device)
+
+        self.target_xyz[env_ids] = targ_xyz
+        self.target_normal[env_ids] = targ_norm
+        self.obj_mass_kg[env_ids] = mass_vals.to(self.device)
+        self.obj_drag_coeff[env_ids] = drag_vals.to(self.device)
+        self.release_delay_substeps[env_ids] = jitter
+
+    def reset(self, env_ids: Tensor | None = None) -> dict[str, Tensor]:
+        """Reset specified parallel environments (or all worlds if env_ids is None).
+
+        Args:
+            env_ids: Optional 1D int64 tensor of world indices to reset.
+
+        Returns:
+            Observation dictionary containing:
+                state: Joint and object physical state, shape (N, 29).
+                goal: Target pose specification, shape (N, goal_dim).
+                context: Physical context vector, shape (N, context_dim).
+        """
+        if env_ids is None:
+            env_ids = torch.arange(self.num_envs, device=self.device, dtype=torch.int64)
+        else:
+            env_ids = env_ids.to(device=self.device, dtype=torch.int64)
+
+        m = int(env_ids.numel())
+        if m == 0:
+            return self.get_obs_dict()
+
+        self._sample_episode_parameters(env_ids)
+
+        self.step_count[env_ids] = 0
+        self.opening_substep_counter[env_ids] = 0
+        self.is_released[env_ids] = False
+        self.has_crossed[env_ids] = False
+        self.pitch_err_deg[env_ids] = 0.0
+        self.release_speed_ms[env_ids] = 0.0
+        self.peak_torque_ratio[env_ids] = 0.0
+        self.prev_action[env_ids] = 0.0
+        self.prev_action[env_ids, 7] = -1.0
+        self.heft_q_hist[env_ids] = 0.0
+        self.heft_dq_hist[env_ids] = 0.0
+        self.heft_tau_hist[env_ids] = 0.0
+
+        q_noise = (torch.rand((m, 7), generator=self.rng_cpu) - 0.5) * 0.006
+        q_init_np = np.array(FR3_Q_HOME, dtype=np.float64)[None, :] + q_noise.numpy()
+        finger_init = min(0.038, max(0.012, self.cfg.projectile_radius_m * 0.92))
+
+        if self.use_mjwarp:
+            qpos_t = wp.to_torch(self.mjw_data.qpos)
+            qvel_t = wp.to_torch(self.mjw_data.qvel)
+            mocap_pos_t = wp.to_torch(self.mjw_data.mocap_pos)
+
+            q_init_dev = torch.as_tensor(q_init_np, device=self.device, dtype=qpos_t.dtype)
+            arm_idx_dev = torch.as_tensor(self.arm_qpos_idx, device=self.device)
+            qpos_t[env_ids.unsqueeze(-1), arm_idx_dev.unsqueeze(0)] = q_init_dev
+            qpos_t[env_ids, self.finger_qpos_idx[0]] = finger_init
+            qpos_t[env_ids, self.finger_qpos_idx[1]] = finger_init
+
+            grasp_pos_dev = torch.as_tensor(
+                self.home_grasp_pos, device=self.device, dtype=qpos_t.dtype
+            )
+            p_adr = self.proj_qpos_adr
+            qpos_t[env_ids, p_adr : p_adr + 3] = grasp_pos_dev
+            qpos_t[env_ids, p_adr + 3 : p_adr + 7] = torch.tensor(
+                [1.0, 0.0, 0.0, 0.0], device=self.device, dtype=qpos_t.dtype
+            )
+            qvel_t[env_ids] = 0.0
+            if mocap_pos_t.shape[1] > self.target_mocap_id:
+                mocap_pos_t[env_ids, self.target_mocap_id] = self.target_xyz[env_ids].to(
+                    mocap_pos_t.dtype
+                )
+            mjwarp.forward(self.mjw_model, self.mjw_data)
+        else:
+            env_ids_cpu = env_ids.cpu().numpy()
+            targ_cpu = self.target_xyz[env_ids].cpu().numpy()
+            for k, wid in enumerate(env_ids_cpu):
+                d = self.cpu_datas[int(wid)]
+                mujoco.mj_resetData(self.mj_model, d)
+                d.qpos[self.arm_qpos_idx] = q_init_np[k]
+                d.qpos[self.finger_qpos_idx] = finger_init
+                mujoco.mj_forward(self.mj_model, d)
+                grasp_pos = d.site_xpos[self.grasp_site_id].copy()
+                p_adr = self.proj_qpos_adr
+                d.qpos[p_adr : p_adr + 3] = grasp_pos
+                d.qpos[p_adr + 3 : p_adr + 7] = np.array([1.0, 0.0, 0.0, 0.0])
+                d.qvel[:] = 0.0
+                if self.mj_model.nmocap > self.target_mocap_id:
+                    d.mocap_pos[self.target_mocap_id] = targ_cpu[k]
+                mujoco.mj_forward(self.mj_model, d)
+
+        state = self._extract_state()
+        self.prev_obj_pos[env_ids] = state[env_ids, 16:19]
+        self.crossing_xyz[env_ids] = state[env_ids, 16:19]
+        return self.get_obs_dict(state=state)
+
+    def _extract_state(self) -> Tensor:
+        """Read current simulator buffers into canonical 29-D state tensor.
+
+        Returns:
+            State tensor of shape (N, 29):
+                [0:7]   arm joint positions (rad)
+                [7:14]  arm joint velocities (rad/s)
+                [14:16] gripper total width (m) and opening rate (m/s)
+                [16:19] projectile base-frame Cartesian position (m)
+                [19:23] projectile unit quaternion (w, x, y, z)
+                [23:26] projectile linear velocity (m/s)
+                [26:29] projectile angular velocity (rad/s)
+        """
+        if self.use_mjwarp:
+            qpos = wp.to_torch(self.mjw_data.qpos).to(torch.float32)
+            qvel = wp.to_torch(self.mjw_data.qvel).to(torch.float32)
+            q = qpos[:, self.arm_qpos_idx]
+            dq = qvel[:, self.arm_qvel_idx]
+            g_pos = (qpos[:, self.finger_qpos_idx[0]] + qpos[:, self.finger_qpos_idx[1]]).unsqueeze(
+                -1
+            )
+            g_vel = (qvel[:, self.finger_qvel_idx[0]] + qvel[:, self.finger_qvel_idx[1]]).unsqueeze(
+                -1
+            )
+            p_adr = self.proj_qpos_adr
+            v_adr = self.proj_qvel_adr
+            obj_pos = qpos[:, p_adr : p_adr + 3]
+            obj_quat = normalize_quaternion(qpos[:, p_adr + 3 : p_adr + 7])
+            obj_lin_vel = qvel[:, v_adr : v_adr + 3]
+            obj_ang_vel = qvel[:, v_adr + 3 : v_adr + 6]
+        else:
+            buf = np.empty((self.num_envs, self.STATE_DIM), dtype=np.float32)
+            p_adr = self.proj_qpos_adr
+            v_adr = self.proj_qvel_adr
+            for i, d in enumerate(self.cpu_datas):
+                buf[i, 0:7] = d.qpos[self.arm_qpos_idx]
+                buf[i, 7:14] = d.qvel[self.arm_qvel_idx]
+                buf[i, 14] = d.qpos[self.finger_qpos_idx[0]] + d.qpos[self.finger_qpos_idx[1]]
+                buf[i, 15] = d.qvel[self.finger_qvel_idx[0]] + d.qvel[self.finger_qvel_idx[1]]
+                buf[i, 16:19] = d.qpos[p_adr : p_adr + 3]
+                buf[i, 19:23] = d.qpos[p_adr + 3 : p_adr + 7]
+                buf[i, 23:26] = d.qvel[v_adr : v_adr + 3]
+                buf[i, 26:29] = d.qvel[v_adr + 3 : v_adr + 6]
+            state_t = torch.from_numpy(buf).to(self.device)
+            state_t[:, 19:23] = normalize_quaternion(state_t[:, 19:23])
+            return state_t
+
+        return torch.cat([q, dq, g_pos, g_vel, obj_pos, obj_quat, obj_lin_vel, obj_ang_vel], dim=-1)
+
+    def get_goal_tensor(self) -> Tensor:
+        """Return per-world goal specification matching configured goal_dim.
+
+        Returns:
+            Goal tensor of shape (N, 3) in xyz mode or (N, 6) in xyz+normal mode, in meters.
+        """
+        if self.cfg.goal_dim == 6:
+            return torch.cat([self.target_xyz, self.target_normal], dim=-1)
+        return self.target_xyz.clone()
+
+    def get_context_tensor(self, blinded: bool = False) -> Tensor:
+        """Return normalized physical context parameters per world.
+
+        Args:
+            blinded: If True, replace ground-truth physical parameters with nominal prior.
+
+        Returns:
+            Context tensor of shape (N, context_dim), dimensionless normalized units.
+        """
+        if blinded:
+            mass_norm = torch.zeros(self.num_envs, device=self.device)
+            drag_norm = torch.zeros(self.num_envs, device=self.device)
+        else:
+            mass_norm = (self.obj_mass_kg - self.cfg.nominal_mass_kg) / max(
+                self.cfg.nominal_mass_kg, 1e-4
+            )
+            drag_norm = (self.obj_drag_coeff - self.cfg.nominal_drag_coeff) / max(
+                self.cfg.nominal_drag_coeff, 1e-4
+            )
+        size_norm = torch.full(
+            (self.num_envs,),
+            (self.cfg.projectile_radius_m - 0.05) / 0.05,
+            device=self.device,
+        )
+        base_ctx = torch.stack([mass_norm, size_norm, drag_norm], dim=-1)
+        if self.cfg.context_dim <= 3:
+            return base_ctx[:, : self.cfg.context_dim]
+
+        task_onehot = torch.zeros((self.num_envs, 3), device=self.device)
+        idx = {"sphere_hoop": 0, "disc_slot": 1, "box_bin": 2}.get(self.cfg.name, 0)
+        task_onehot[:, idx] = 1.0
+        extra = torch.zeros((self.num_envs, self.cfg.context_dim - 6), device=self.device)
+        return torch.cat([base_ctx, task_onehot, extra], dim=-1)
+
+    def get_obs_dict(self, state: Tensor | None = None) -> dict[str, Tensor]:
+        """Assemble current observation dictionary for policies and trainers.
+
+        Args:
+            state: Optional pre-extracted state tensor of shape (N, 29).
+
+        Returns:
+            Dictionary with keys 'state', 'goal', 'context', and 'prev_action'.
+        """
+        s = self._extract_state() if state is None else state
+        return {
+            "state": s,
+            "goal": self.get_goal_tensor(),
+            "context": self.get_context_tensor(),
+            "prev_action": self.prev_action.clone(),
+        }
+
+    def get_pre_swing_heft_history(self) -> tuple[Tensor, Tensor, Tensor]:
+        """Return 5-step (100 ms) proprioceptive lift micro-history for physical context estimation.
+
+        Returns:
+            Tuple of (q_hist, dq_hist, tau_hist), each of shape (N, 5, 7) in SI units.
+        """
+        return (
+            self.heft_q_hist.clone(),
+            self.heft_dq_hist.clone(),
+            self.heft_tau_hist.clone(),
+        )
+
+    def step(self, action: Tensor) -> tuple[dict[str, Tensor], Tensor, Tensor, dict[str, Tensor]]:
+        """Advance all parallel environments by one 50 Hz control step (4 physics substeps).
+
+        Args:
+            action: Normalized policy commands in [-1, 1]^8, shape (N, 8).
+
+        Returns:
+            Tuple of (obs_dict, reward, done, info_dict):
+                obs_dict: Next state/goal/context dictionary.
+                reward: Dense scalar reward per world, shape (N,).
+                done: Boolean episode termination mask, shape (N,).
+                info_dict: Telemetry tensors (landing_error_cm, success, peak_torque_ratio, etc.).
+        """
+        act = torch.clamp(action.to(device=self.device, dtype=torch.float32), -1.0, 1.0)
+        q_des, grip_width = action_to_targets(act, zeta_max=self.cfg.residual_scale_rad)
+        wants_open = grip_width.squeeze(-1) >= 0.045
+
+        step_peak_tau_ratio = torch.zeros(self.num_envs, device=self.device)
+        last_tau = torch.zeros((self.num_envs, 7), device=self.device)
+
+        for _ in range(self.cfg.substeps):
+            self.opening_substep_counter = torch.where(
+                wants_open,
+                self.opening_substep_counter + 1,
+                torch.zeros_like(self.opening_substep_counter),
+            )
+            effective_open = wants_open & (
+                self.opening_substep_counter > self.release_delay_substeps
+            )
+            finger_cmd = torch.where(
+                effective_open,
+                0.5 * grip_width.squeeze(-1),
+                torch.full_like(grip_width.squeeze(-1), 0.0),
+            )
+
+            cur_state = self._extract_state()
+            q_cur = cur_state[:, 0:7]
+            dq_cur = cur_state[:, 7:14]
+            tau = compute_pd_torques(q_des, q_cur, dq_cur, kp=self.kp_tensor, kd=self.kd_tensor)
+            last_tau = tau
+            tau_ratio = torch.amax(torch.abs(tau) / self.tau_max_tensor, dim=-1)
+            step_peak_tau_ratio = torch.maximum(step_peak_tau_ratio, tau_ratio)
+
+            newly_released = (~self.is_released) & effective_open
+            if torch.any(newly_released):
+                rel_spd = torch.linalg.vector_norm(cur_state[:, 23:26], ord=2, dim=-1)
+                self.release_speed_ms = torch.where(newly_released, rel_spd, self.release_speed_ms)
+                self.is_released = self.is_released | newly_released
+
+            self._step_physics_substep(tau, finger_cmd, effective_open)
+
+        next_state = self._extract_state()
+        step_idx = int(self.step_count[0].item())
+        if step_idx < 5:
+            self.heft_q_hist[:, step_idx] = next_state[:, 0:7]
+            self.heft_dq_hist[:, step_idx] = next_state[:, 7:14]
+            self.heft_tau_hist[:, step_idx] = last_tau
+
+        self.peak_torque_ratio = torch.maximum(self.peak_torque_ratio, step_peak_tau_ratio)
+        self._update_crossing_metrics(next_state)
+
+        self.step_count += 1
+        done = self.step_count >= self.cfg.episode_steps
+
+        reward, success, landing_err_cm = self._compute_reward_and_success(next_state, act, done)
+        self.prev_obj_pos = next_state[:, 16:19].clone()
+        self.prev_action = act.clone()
+
+        info = {
+            "landing_error_cm": landing_err_cm,
+            "crossing_xyz": self.crossing_xyz.clone(),
+            "target_xyz": self.target_xyz.clone(),
+            "pitch_err_deg": self.pitch_err_deg.clone(),
+            "release_speed_ms": self.release_speed_ms.clone(),
+            "peak_torque_ratio": self.peak_torque_ratio.clone(),
+            "obj_mass_kg": self.obj_mass_kg.clone(),
+            "obj_drag_coeff": self.obj_drag_coeff.clone(),
+            "success": success,
+        }
+        return self.get_obs_dict(state=next_state), reward, done, info
+
+    def _step_physics_substep(self, tau: Tensor, finger_cmd: Tensor, is_open: Tensor) -> None:
+        """Apply joint torques and finger actuator targets for 1 physics substep.
+
+        Args:
+            tau: Clamped joint actuator torques in N*m, shape (N, 7).
+            finger_cmd: Per-finger slide target in [0.0, 0.04] m, shape (N,).
+            is_open: Boolean mask indicating whether gripper jaws have opened, shape (N,).
+        """
+        _ = is_open
+        if self.use_mjwarp:
+            ctrl_t = wp.to_torch(self.mjw_data.ctrl)
+            ctrl_t[:, 0:7] = tau.to(ctrl_t.dtype)
+            ctrl_t[:, 7] = finger_cmd.to(ctrl_t.dtype)
+            ctrl_t[:, 8] = finger_cmd.to(ctrl_t.dtype)
+            mjwarp.step(self.mjw_model, self.mjw_data)
+        else:
+            tau_np = tau.detach().cpu().numpy()
+            f_np = finger_cmd.detach().cpu().numpy()
+            mass_np = self.obj_mass_kg.detach().cpu().numpy()
+            drag_scale_np = (
+                (self.obj_drag_coeff / max(self.cfg.nominal_drag_coeff, 1e-5))
+                .detach()
+                .cpu()
+                .numpy()
+            )
+            v_adr = self.proj_qvel_adr
+            area = math.pi * (self.cfg.projectile_radius_m**2)
+
+            for i, d in enumerate(self.cpu_datas):
+                self.mj_model.body_mass[self.proj_body_id] = float(mass_np[i])
+                d.ctrl[0:7] = tau_np[i]
+                d.ctrl[7] = f_np[i]
+                d.ctrl[8] = f_np[i]
+
+                extra_drag_coeff = float(self.cfg.nominal_drag_coeff) * (
+                    float(drag_scale_np[i]) - 1.0
+                )
+                v_obj = d.qvel[v_adr : v_adr + 3]
+                spd = float(np.linalg.norm(v_obj))
+                if spd > 1e-3 and abs(extra_drag_coeff) > 1e-4:
+                    d.xfrc_applied[self.proj_body_id, 0:3] = (
+                        -0.5 * 1.225 * extra_drag_coeff * area * spd * v_obj
+                    )
+                else:
+                    d.xfrc_applied[self.proj_body_id, 0:3] = 0.0
+
+                mujoco.mj_step(self.mj_model, d)
+
+    def _update_crossing_metrics(self, next_state: Tensor) -> None:
+        """Interpolate exact target-plane crossing coordinates and orientation angles.
+
+        Args:
+            next_state: Newly stepped physical state tensor, shape (N, 29).
+        """
+        cur_pos = next_state[:, 16:19]
+        cur_quat = next_state[:, 19:23]
+        prev_pos = self.prev_obj_pos
+
+        if self.cfg.name == "disc_slot":
+            # Detect radial plane crossing outward toward slot center.
+            prev_d = torch.sum((prev_pos - self.target_xyz) * self.target_normal, dim=-1)
+            cur_d = torch.sum((cur_pos - self.target_xyz) * self.target_normal, dim=-1)
+            crossed_now = (~self.has_crossed) & (prev_d > 0.0) & (cur_d <= 0.0)
+            denom = torch.clamp(prev_d - cur_d, min=1e-6)
+            alpha = torch.clamp(prev_d / denom, 0.0, 1.0).unsqueeze(-1)
+        elif self.cfg.name == "box_bin":
+            # Track instantaneous position for resting bin evaluation.
+            crossed_now = torch.ones_like(self.has_crossed)
+            alpha = torch.ones((self.num_envs, 1), device=self.device)
+        else:
+            # Detect downward crossing of target horizontal plane z = z_hoop.
+            z_targ = self.target_xyz[:, 2]
+            prev_dz = prev_pos[:, 2] - z_targ
+            cur_dz = cur_pos[:, 2] - z_targ
+            crossed_now = (~self.has_crossed) & self.is_released & (prev_dz >= 0.0) & (cur_dz < 0.0)
+            denom = torch.clamp(prev_dz - cur_dz, min=1e-6)
+            alpha = torch.clamp(prev_dz / denom, 0.0, 1.0).unsqueeze(-1)
+
+        interp_pos = prev_pos + alpha * (cur_pos - prev_pos)
+        self.crossing_xyz = torch.where(crossed_now.unsqueeze(-1), interp_pos, self.crossing_xyz)
+
+        # Compute body local z-axis alignment with world vertical e_z = (0, 0, 1) from quaternion.
+        qx, qy = cur_quat[:, 1], cur_quat[:, 2]
+        nz_world = 1.0 - 2.0 * (qx * qx + qy * qy)
+        tilt_deg = torch.rad2deg(torch.acos(torch.clamp(torch.abs(nz_world), 0.0, 1.0)))
+        self.pitch_err_deg = torch.where(crossed_now, tilt_deg, self.pitch_err_deg)
+
+        if self.cfg.name != "box_bin":
+            self.has_crossed = self.has_crossed | crossed_now
+            # For episodes that have not crossed yet, keep closest approach updated as fallback.
+            cur_dist = torch.linalg.vector_norm(cur_pos - self.target_xyz, ord=2, dim=-1)
+            best_dist = torch.linalg.vector_norm(self.crossing_xyz - self.target_xyz, ord=2, dim=-1)
+            closer = (~self.has_crossed) & (cur_dist < best_dist)
+            self.crossing_xyz = torch.where(closer.unsqueeze(-1), cur_pos, self.crossing_xyz)
+
+    def _compute_reward_and_success(
+        self, state: Tensor, action: Tensor, done: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Evaluate step dense reward, binary task success, and landing error in centimeters.
+
+        Args:
+            state: Current state tensor, shape (N, 29).
+            action: Executed action tensor, shape (N, 8).
+            done: Episode completion mask, shape (N,).
+
+        Returns:
+            Tuple of (reward, success, landing_error_cm), each of shape (N,).
+        """
+        obj_pos = state[:, 16:19]
+        dq = state[:, 7:14]
+        dq_max = torch.tensor([2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61], device=self.device)
+
+        dist_to_target = torch.linalg.vector_norm(obj_pos - self.target_xyz, ord=2, dim=-1)
+        target_loss = torch.nn.functional.huber_loss(
+            obj_pos, self.target_xyz, reduction="none", delta=0.05
+        ).sum(dim=-1)
+
+        vel_excess = torch.relu(torch.abs(dq) - 0.95 * dq_max)
+        reg_loss = 0.02 * torch.sum(vel_excess * vel_excess, dim=-1) + 0.005 * torch.sum(
+            (action - self.prev_action) ** 2, dim=-1
+        )
+
+        landing_err_m = torch.linalg.vector_norm(self.crossing_xyz - self.target_xyz, ord=2, dim=-1)
+        landing_err_cm = landing_err_m * 100.0
+
+        if self.cfg.name == "disc_slot":
+            rel = self.crossing_xyz - self.target_xyz
+            horiz_err = torch.sqrt(rel[:, 0] ** 2 + rel[:, 1] ** 2)
+            vert_err = torch.abs(rel[:, 2])
+            success = (
+                self.has_crossed
+                & (horiz_err <= 0.5 * self.cfg.slot_width_m)
+                & (vert_err <= 0.5 * self.cfg.slot_height_m)
+                & (self.pitch_err_deg <= self.cfg.max_roll_deg)
+            )
+        elif self.cfg.name == "box_bin":
+            rel = torch.abs(obj_pos - self.target_xyz)
+            spd = torch.linalg.vector_norm(state[:, 23:26], ord=2, dim=-1)
+            bx, by, bz = self.cfg.bin_size_m
+            in_bin = (rel[:, 0] <= 0.5 * bx) & (rel[:, 1] <= 0.5 * by) & (rel[:, 2] <= bz)
+            success = in_bin & (
+                torch.where(done, spd <= 0.35, torch.ones_like(done, dtype=torch.bool))
+            )
+        else:
+            clear_radius = max(0.05, self.cfg.hoop_radius_m - self.cfg.projectile_radius_m)
+            xy_err = torch.linalg.vector_norm(
+                self.crossing_xyz[:, :2] - self.target_xyz[:, :2], ord=2, dim=-1
+            )
+            success = self.has_crossed & (xy_err <= clear_radius)
+
+        in_target_step = dist_to_target <= self.cfg.hoop_radius_m
+        reward = -(target_loss + reg_loss) + 5.0 * in_target_step.to(torch.float32)
+        return reward, success, landing_err_cm
+
+    def render_rgb(
+        self,
+        env_id: int = 0,
+        camera_name: str = "third_person",
+        width: int = 1920,
+        height: int = 1080,
+    ) -> np.ndarray:
+        """Render an offscreen RGB frame for visualization or VLA camera input.
+
+        Args:
+            env_id: Index of the world to render.
+            camera_name: Named camera defined in the MJCF scene.
+            width: Output frame width in pixels.
+            height: Output frame height in pixels.
+
+        Returns:
+            Uint8 RGB image array of shape (height, width, 3).
+        """
+        render_data = mujoco.MjData(self.mj_model)
+        if self.use_mjwarp:
+            qpos_np = wp.to_torch(self.mjw_data.qpos)[env_id].detach().cpu().numpy()
+            qvel_np = wp.to_torch(self.mjw_data.qvel)[env_id].detach().cpu().numpy()
+            render_data.qpos[:] = qpos_np
+            render_data.qvel[:] = qvel_np
+            if self.mj_model.nmocap > self.target_mocap_id:
+                render_data.mocap_pos[self.target_mocap_id] = (
+                    self.target_xyz[env_id].detach().cpu().numpy()
+                )
+        else:
+            src = self.cpu_datas[env_id]
+            render_data.qpos[:] = src.qpos
+            render_data.qvel[:] = src.qvel
+            if self.mj_model.nmocap > self.target_mocap_id:
+                render_data.mocap_pos[:] = src.mocap_pos
+        mujoco.mj_forward(self.mj_model, render_data)
+
+        with mujoco.Renderer(self.mj_model, height=height, width=width) as renderer:
+            renderer.update_scene(render_data, camera=camera_name)
+            return renderer.render().copy()

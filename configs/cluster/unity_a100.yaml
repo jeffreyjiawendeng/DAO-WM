@@ -1,0 +1,7 @@
+name: unity_a100
+device: cuda
+num_envs: 4096
+num_gpus: 1
+replay_capacity_steps: 1000
+cuda_graph: true
+compile_kernels: true

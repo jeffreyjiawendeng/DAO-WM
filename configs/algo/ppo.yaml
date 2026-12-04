@@ -1,0 +1,19 @@
+name: ppo
+
+policy:
+  actor_dims: [1024, 512, 256]
+  critic_dims: [512, 256, 128]
+  init_log_std: -0.5
+
+ppo:
+  horizon: 32
+  num_minibatches: 4
+  update_epochs: 5
+  clip_eps: 0.2
+  discount_gamma: 0.99
+  gae_lambda: 0.95
+  vf_coef: 0.5
+  ent_coef: 0.002
+  max_grad_norm: 1.0
+  lr: 3.0e-4
+  in_target_bonus: 5.0

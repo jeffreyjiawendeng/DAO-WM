@@ -1,0 +1,28 @@
+name: sphere_hoop
+scene_xml: assets/franka_fr3/scene_sphere_hoop.xml
+control_hz: 50
+control_dt: 0.02
+sim_dt: 0.005
+substeps: 4
+episode_steps: 60
+state_dim: 29
+action_dim: 8
+goal_dim: 3
+context_dim: 3
+residual_scale_rad: 1.25
+
+projectile:
+  type: sphere
+  radius_m: 0.035
+  nominal_mass_kg: 0.15
+  mass_range_kg: [0.10, 0.20]
+  nominal_drag_coeff: 0.47
+  drag_scale_range: [0.85, 1.15]
+  release_jitter_substeps: [0, 2]
+
+target:
+  type: hoop
+  hoop_radius_m: 0.20
+  rho_range_m: [1.20, 2.20]
+  azimuth_range_rad: [-0.52, 0.52]
+  z_range_m: [0.30, 0.80]
