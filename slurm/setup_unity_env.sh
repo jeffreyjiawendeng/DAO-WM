@@ -18,8 +18,8 @@ if [[ ! -e logs ]]; then
 fi
 
 module purge
-module load cuda/12.4
 module load conda/latest
+module load cuda/12.6 2>/dev/null || module load cuda 2>/dev/null || true
 
 if [[ ! -d "${WORK_ROOT}/envs/dao_wm" ]]; then
     conda create -y -p "${WORK_ROOT}/envs/dao_wm" python=3.11

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=daowm_full_suite
 #SBATCH --partition=gpu
-#SBATCH --constraint="a100|h100|l40s"
+#SBATCH --constraint="[a100|h100|l40s]"
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:1
 #SBATCH --mem=64G
-#SBATCH --time=03:00:00
+#SBATCH --time=02:00:00
 #SBATCH --array=0-26%9
 #SBATCH --output=logs/full_suite_%A_%a.out
 #SBATCH --error=logs/full_suite_%A_%a.err
@@ -24,7 +24,8 @@ export MUJOCO_GL="egl"
 mkdir -p "${WARP_CACHE_PATH}" "${WORK_ROOT}/raw_data/full_suite/train_curves" "${WORK_ROOT}/checkpoints/full_suite"
 
 module purge
-module load cuda/12.4 conda/latest
+module load conda/latest
+module load cuda/12.6 2>/dev/null || module load cuda 2>/dev/null || true
 eval "$(conda shell.bash hook)"
 conda activate "${WORK_ROOT}/envs/dao_wm"
 

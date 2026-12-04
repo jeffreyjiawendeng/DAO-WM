@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=daowm_render_eval
 #SBATCH --partition=gpu
-#SBATCH --constraint="l40s|a100"
+#SBATCH --constraint="[l40s|a100]"
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -21,7 +21,8 @@ export MUJOCO_GL="egl"
 mkdir -p "${WORK_ROOT}/figures_ieee" "${WORK_ROOT}/figures_slides" "${WORK_ROOT}/tables" "${WORK_ROOT}/media"
 
 module purge
-module load cuda/12.4 conda/latest
+module load conda/latest
+module load cuda/12.6 2>/dev/null || module load cuda 2>/dev/null || true
 eval "$(conda shell.bash hook)"
 conda activate "${WORK_ROOT}/envs/dao_wm"
 
