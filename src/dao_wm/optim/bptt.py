@@ -213,7 +213,27 @@ def compute_imagined_bptt_losses(
 
     obj_pos = pred_states[:, :, 16:19]
     obj_quat = pred_states[:, :, 19:23]
+    obj_vel = pred_states[:, :, 23:26]
     arm_dq = pred_states[:, :, 7:14]
+
+    # Differentiable post-horizon ballistic flight continuation (28 steps = 0.56 s at 50 Hz)
+    # so long-range throws and shorter imagination horizons reach the target plane cleanly.
+    p_bal = obj_pos[:, -1]
+    v_bal = obj_vel[:, -1]
+    grav_vec = torch.cat(
+        [torch.zeros_like(v_bal[:, :2]), torch.full_like(v_bal[:, 2:3], -9.81)], dim=-1
+    )
+    bal_pos_seq: list[Tensor] = []
+    bal_vel_seq: list[Tensor] = []
+    for _ in range(28):
+        spd = torch.sqrt(torch.sum(v_bal * v_bal, dim=-1, keepdim=True) + 1e-6)
+        v_bal = v_bal + 0.02 * (grav_vec - 0.012 * spd * v_bal)
+        p_bal = p_bal + 0.02 * v_bal
+        bal_pos_seq.append(p_bal)
+        bal_vel_seq.append(v_bal)
+
+    full_pos = torch.cat([obj_pos, torch.stack(bal_pos_seq, dim=1)], dim=1)
+    full_vel = torch.cat([obj_vel, torch.stack(bal_vel_seq, dim=1)], dim=1)
 
     target_xyz = goal[:, :3]
     if goal.shape[-1] >= 6:
@@ -224,23 +244,42 @@ def compute_imagined_bptt_losses(
             dim=-1,
         )
 
-    # Soft attention weight peaking as projectile crosses the target plane.
-    plane_dist = torch.abs(
-        torch.sum((obj_pos - target_xyz.unsqueeze(1)) * plane_normal.unsqueeze(1), dim=-1)
-    )
-    attn_weights = torch.softmax(-cfg.crossing_softmax_beta * plane_dist, dim=1)
-    soft_crossing_pos = torch.sum(attn_weights.unsqueeze(-1) * obj_pos, dim=1)
+    # Gate crossing attention onto post-release forward flight & downward plane entry.
+    r_xy = torch.sqrt(full_pos[:, :, 0] ** 2 + full_pos[:, :, 1] ** 2 + 1e-6)
+    flight_gate = torch.sigmoid(8.0 * (r_xy - 0.72))
+    is_horiz_plane = (torch.abs(plane_normal[:, 2:3]) > 0.5).to(full_pos.dtype)
+    down_gate = is_horiz_plane * torch.sigmoid(-2.5 * full_vel[:, :, 2]) + (1.0 - is_horiz_plane)
 
-    target_loss_per_sample = F.huber_loss(
+    plane_dist = torch.abs(
+        torch.sum((full_pos - target_xyz.unsqueeze(1)) * plane_normal.unsqueeze(1), dim=-1)
+    )
+    attn_logits = -cfg.crossing_softmax_beta * plane_dist + 5.0 * torch.log(
+        flight_gate * down_gate + 1e-3
+    )
+    attn_weights = torch.softmax(attn_logits, dim=1)
+    soft_crossing_pos = torch.sum(attn_weights.unsqueeze(-1) * full_pos, dim=1)
+
+    # Global softmin closest-approach term provides strong gradient even prior to first hoop reach.
+    post_swing_pos = full_pos[:, max(1, cfg.horizon // 2) :, :]
+    dist_3d = torch.sqrt(torch.sum((post_swing_pos - target_xyz.unsqueeze(1)) ** 2, dim=-1) + 1e-6)
+    closest_weights = torch.softmax(-10.0 * dist_3d, dim=1)
+    soft_closest_pos = torch.sum(closest_weights.unsqueeze(-1) * post_swing_pos, dim=1)
+
+    crossing_huber = F.huber_loss(
         soft_crossing_pos, target_xyz, reduction="none", delta=cfg.huber_delta
     ).sum(dim=-1)
+    closest_huber = F.huber_loss(
+        soft_closest_pos, target_xyz, reduction="none", delta=cfg.huber_delta
+    ).sum(dim=-1)
+    target_loss_per_sample = 0.70 * crossing_huber + 0.30 * closest_huber
 
-    # Optional smooth disc planar alignment loss 1 - (n_disc . e_z)^2 weighted at crossing.
+    # Optional smooth disc planar alignment loss 1 - (n_disc . e_z)^2 weighted over WM horizon.
+    wm_attn = torch.softmax(-cfg.crossing_softmax_beta * plane_dist[:, : cfg.horizon], dim=1)
     qx, qy = obj_quat[:, :, 1], obj_quat[:, :, 2]
     nz_world = 1.0 - 2.0 * (qx * qx + qy * qy)
     orient_step_err = 1.0 - nz_world * nz_world
     orient_loss_per_sample = cfg.orientation_loss_weight * torch.sum(
-        attn_weights * orient_step_err, dim=1
+        wm_attn * orient_step_err, dim=1
     )
 
     dq_max = torch.cat(

@@ -91,7 +91,7 @@ def test_fr3_ballistic_swing_and_release_physics() -> None:
     env = MJWarpBallisticEnv(EnvConfig(num_envs=4, device="cpu", seed=77))
     env.reset()
 
-    for t in range(30):
+    for t in range(45):
         act = torch.zeros((4, 8), dtype=torch.float32)
         if t < 6:
             act[:, 1] = -0.8

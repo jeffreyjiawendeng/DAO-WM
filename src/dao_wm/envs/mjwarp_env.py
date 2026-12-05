@@ -275,7 +275,7 @@ class MJWarpBallisticEnv:
 
         self.step_count = torch.zeros(n, device=dev, dtype=torch.int32)
         self.release_delay_substeps = torch.zeros(n, device=dev, dtype=torch.int32)
-        self.opening_substep_counter = torch.zeros(n, device=dev, dtype=torch.int32)
+        self.grip_cmd_history = torch.zeros((n, 4), device=dev, dtype=torch.float32)
         self.is_released = torch.zeros(n, device=dev, dtype=torch.bool)
         self.has_crossed = torch.zeros(n, device=dev, dtype=torch.bool)
 
@@ -304,8 +304,11 @@ class MJWarpBallisticEnv:
         """Initialize either GPU mujoco_warp arrays or CPU MjData instances."""
         if self.use_mjwarp:
             wp.init()
+            self.mj_model.opt.iterations = 12
             self.mjw_model = mjwarp.put_model(self.mj_model)
-            self.mjw_data = mjwarp.make_data(self.mj_model, nworld=self.num_envs)
+            self.mjw_data = mjwarp.make_data(
+                self.mj_model, nworld=self.num_envs, nconmax=64, njmax=256
+            )
             self.cpu_datas: list[mujoco.MjData] = []
         else:
             self.mjw_model = None
@@ -417,7 +420,7 @@ class MJWarpBallisticEnv:
         self._sample_episode_parameters(env_ids)
 
         self.step_count[env_ids] = 0
-        self.opening_substep_counter[env_ids] = 0
+        self.grip_cmd_history[env_ids] = 0.0
         self.is_released[env_ids] = False
         self.has_crossed[env_ids] = False
         self.pitch_err_deg[env_ids] = 0.0
@@ -624,25 +627,23 @@ class MJWarpBallisticEnv:
         """
         act = torch.clamp(action.to(device=self.device, dtype=torch.float32), -1.0, 1.0)
         q_des, grip_width = action_to_targets(act, zeta_max=self.cfg.residual_scale_rad)
-        wants_open = grip_width.squeeze(-1) >= 0.045
+        in_heft_window = self.step_count < 5
+        desired_finger = torch.where(
+            in_heft_window,
+            torch.zeros_like(grip_width.squeeze(-1)),
+            0.5 * grip_width.squeeze(-1),
+        )
 
         step_peak_tau_ratio = torch.zeros(self.num_envs, device=self.device)
         last_tau = torch.zeros((self.num_envs, 7), device=self.device)
+        env_arange = torch.arange(self.num_envs, device=self.device)
 
         for _ in range(self.cfg.substeps):
-            self.opening_substep_counter = torch.where(
-                wants_open,
-                self.opening_substep_counter + 1,
-                torch.zeros_like(self.opening_substep_counter),
-            )
-            effective_open = wants_open & (
-                self.opening_substep_counter > self.release_delay_substeps
-            )
-            finger_cmd = torch.where(
-                effective_open,
-                0.5 * grip_width.squeeze(-1),
-                torch.full_like(grip_width.squeeze(-1), 0.0),
-            )
+            # Shift 4-substep finger command delay line and index by per-world jitter (0..2).
+            self.grip_cmd_history = torch.roll(self.grip_cmd_history, shifts=1, dims=1)
+            self.grip_cmd_history[:, 0] = desired_finger
+            delay_idx = torch.clamp(self.release_delay_substeps.to(torch.int64), 0, 3)
+            finger_cmd = self.grip_cmd_history[env_arange, delay_idx]
 
             cur_state = self._extract_state()
             q_cur = cur_state[:, 0:7]
@@ -652,6 +653,7 @@ class MJWarpBallisticEnv:
             tau_ratio = torch.amax(torch.abs(tau) / self.tau_max_tensor, dim=-1)
             step_peak_tau_ratio = torch.maximum(step_peak_tau_ratio, tau_ratio)
 
+            effective_open = (~in_heft_window) & (finger_cmd >= 0.033)
             newly_released = (~self.is_released) & effective_open
             if torch.any(newly_released):
                 rel_spd = torch.linalg.vector_norm(cur_state[:, 23:26], ord=2, dim=-1)
@@ -704,6 +706,21 @@ class MJWarpBallisticEnv:
             ctrl_t[:, 0:7] = tau.to(ctrl_t.dtype)
             ctrl_t[:, 7] = finger_cmd.to(ctrl_t.dtype)
             ctrl_t[:, 8] = finger_cmd.to(ctrl_t.dtype)
+
+            # Apply per-world aerodynamic drag & mass perturbation forces on GPU.
+            qvel_t = wp.to_torch(self.mjw_data.qvel).to(torch.float32)
+            xfrc_t = wp.to_torch(self.mjw_data.xfrc_applied)
+            v_adr = self.proj_qvel_adr
+            v_obj_t = qvel_t[:, v_adr : v_adr + 3]
+            spd_t = torch.linalg.vector_norm(v_obj_t, ord=2, dim=-1, keepdim=True)
+            area = math.pi * (self.cfg.projectile_radius_m**2)
+            extra_drag = (self.obj_drag_coeff - self.cfg.nominal_drag_coeff).unsqueeze(-1)
+            f_drag_t = -0.5 * 1.225 * extra_drag * area * spd_t * v_obj_t
+            delta_m = (self.obj_mass_kg - self.cfg.nominal_mass_kg).unsqueeze(-1)
+            f_grav_delta = torch.cat(
+                [torch.zeros_like(delta_m), torch.zeros_like(delta_m), -9.81 * delta_m], dim=-1
+            )
+            xfrc_t[:, self.proj_body_id, 0:3] = (f_drag_t + f_grav_delta).to(xfrc_t.dtype)
             mjwarp.step(self.mjw_model, self.mjw_data)
         else:
             tau_np = tau.detach().cpu().numpy()

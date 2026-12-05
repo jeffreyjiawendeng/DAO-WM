@@ -34,7 +34,7 @@ optim:
   adamw_lr: 3.0e-4
   weight_decay: 1.0e-4
   cotangent_clip_kappa: 3.0
-  high_lr_multiplier: 4.0
+  high_lr_multiplier: 2.0
   decay_trigger_sr: 0.75
   decay_trigger_iter: 1400
   decay_span_iters: 300

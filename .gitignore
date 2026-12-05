@@ -231,6 +231,7 @@ checkpoints/
 wandb/
 media/
 figures/
+figures_*/
 tables/
 logs/
 warp_cache/

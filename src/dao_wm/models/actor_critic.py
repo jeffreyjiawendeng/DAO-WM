@@ -71,6 +71,11 @@ class ResidualBallisticActor(nn.Module):
 
         in_dim = self.state_dim + self.goal_dim + self.context_dim + self.action_dim
         self.net = _build_mlp(in_dim, hidden_dims, self.action_dim)
+        if self.action_dim >= 8:
+            last_layer = self.net[-1]
+            if isinstance(last_layer, nn.Linear) and last_layer.bias is not None:
+                with torch.no_grad():
+                    last_layer.bias[7] = 0.25
 
     def forward_logits(
         self,
