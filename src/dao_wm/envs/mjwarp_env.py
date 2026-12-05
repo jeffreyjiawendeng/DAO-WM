@@ -161,6 +161,32 @@ def resolve_asset_path(relative_or_abs_path: str) -> Path:
     return (repo_root / candidate).resolve()
 
 
+def load_hd_render_model(xml_path: Path) -> mujoco.MjModel:
+    """Compile scene MJCF with high-poly `fr3_visual_hd.xml` meshes in-memory for HD rendering.
+
+    Keeps batched `mjwarp` physics free of visual-mesh convex-hull overhead during training
+    while providing 240k-triangle Franka Research 3 industrial visuals for offscreen videos.
+
+    Args:
+        xml_path: Path to the task scene MJCF file.
+
+    Returns:
+        Compiled MjModel with identical `nq`/`nv`/`nmocap` layout and high-poly visual meshes.
+    """
+    hd_inc = xml_path.parent / "fr3_visual_hd.xml"
+    if not hd_inc.exists():
+        return mujoco.MjModel.from_xml_path(str(xml_path))
+    raw_xml = xml_path.read_text(encoding="utf-8").replace(
+        'file="fr3.xml"', 'file="fr3_visual_hd.xml"'
+    )
+    assets: dict[str, bytes] = {}
+    for asset_file in xml_path.parent.rglob("*"):
+        if asset_file.is_file() and asset_file != xml_path:
+            rel_key = asset_file.relative_to(xml_path.parent).as_posix()
+            assets[rel_key] = asset_file.read_bytes()
+    return mujoco.MjModel.from_xml_string(raw_xml, assets=assets)
+
+
 class MJWarpBallisticEnv:
     """Batched FR3 ballistic manipulation environment backed by MuJoCo Warp or CPU MuJoCo.
 
@@ -192,6 +218,7 @@ class MJWarpBallisticEnv:
 
         self.mj_model = mujoco.MjModel.from_xml_path(str(xml_path))
         self.mj_model.opt.timestep = cfg.control_dt / float(cfg.substeps)
+        self._hd_render_model: mujoco.MjModel | None = None
 
         self._resolve_model_indices()
         self._init_rng(cfg.seed)
@@ -434,7 +461,7 @@ class MJWarpBallisticEnv:
         q_noise = (torch.rand((m, 7), generator=self.rng_cpu) - 0.5) * 0.006
         q_init_np = np.array(FR3_Q_HOME, dtype=np.float64)[None, :] + q_noise.numpy()
         grip_half_m = {
-            "disc_slot": 0.032,
+            "disc_slot": 0.026,
             "box_bin": 0.028,
         }.get(self.cfg.name, self.cfg.projectile_radius_m)
         finger_init = min(0.036, max(0.012, grip_half_m * 0.92))
@@ -742,13 +769,49 @@ class MJWarpBallisticEnv:
             f_grav_delta = torch.cat(
                 [torch.zeros_like(f_grav_z), torch.zeros_like(f_grav_z), f_grav_z], dim=-1
             )
-            xfrc_t[:, self.proj_body_id, 0:3] = (f_drag_t + f_grav_delta).to(xfrc_t.dtype)
+            if self.cfg.name == "disc_slot":
+                p_adr = self.proj_qpos_adr
+                qpos_f = wp.to_torch(self.mjw_data.qpos).to(torch.float32)
+                rq = normalize_quaternion(qpos_f[:, p_adr + 3 : p_adr + 7])
+                qw, qx, qy, qz = rq[:, 0], rq[:, 1], rq[:, 2], rq[:, 3]
+                nx = 2.0 * (qx * qz + qw * qy)
+                ny = 2.0 * (qy * qz - qw * qx)
+                nz_val = 1.0 - 2.0 * (qx * qx + qy * qy)
+                nz_sgn = torch.where(nz_val >= 0.0, 1.0, -1.0)
+                v_horiz_sq = torch.clamp(v_obj_t[:, 0:1] ** 2 + v_obj_t[:, 1:2] ** 2, max=25.0)
+                open_f = is_open.to(torch.float32).unsqueeze(-1)
+                lift_gain = 0.088 * torch.clamp(1.0 + 0.5 * rel_drag, min=0.5)
+                f_lift_z = open_f * lift_gain * torch.abs(nz_val).unsqueeze(-1) * v_horiz_sq
+                f_lift_vec = torch.cat(
+                    [torch.zeros_like(f_lift_z), torch.zeros_like(f_lift_z), f_lift_z], dim=-1
+                )
+                xfrc_t[:, self.proj_body_id, 0:3] = (f_drag_t + f_grav_delta + f_lift_vec).to(
+                    xfrc_t.dtype
+                )
+
+                air_gate = open_f * torch.clamp((spd_t * spd_t) / 9.0, 0.0, 1.0)
+                tau_dihedral = 0.24 * torch.stack([ny * nz_sgn, -nx * nz_sgn], dim=-1)
+                w_xy = torch.clamp(
+                    torch.nan_to_num(
+                        qvel_t[:, v_adr + 3 : v_adr + 5], nan=0.0, posinf=15.0, neginf=-15.0
+                    ),
+                    -15.0,
+                    15.0,
+                )
+                xfrc_t[:, self.proj_body_id, 3:5] = (
+                    air_gate * tau_dihedral - (0.005 + 0.013 * air_gate) * w_xy
+                ).to(xfrc_t.dtype)
+            else:
+                xfrc_t[:, self.proj_body_id, 0:3] = (f_drag_t + f_grav_delta).to(xfrc_t.dtype)
             mjwarp.step(self.mjw_model, self.mjw_data)
         else:
             tau_np = tau.detach().cpu().numpy()
             f_np = finger_cmd.detach().cpu().numpy()
             drag_gain_np = drag_gain.squeeze(-1).detach().cpu().numpy()
             f_grav_z_np = f_grav_z.squeeze(-1).detach().cpu().numpy()
+            rel_drag_np = rel_drag.squeeze(-1).detach().cpu().numpy()
+            is_open_np = is_open.detach().cpu().numpy()
+            p_adr = self.proj_qpos_adr
             v_adr = self.proj_qvel_adr
 
             for i, d in enumerate(self.cpu_datas):
@@ -763,6 +826,26 @@ class MJWarpBallisticEnv:
                 spd = min(float(np.linalg.norm(v_obj)), 20.0)
                 f_ext = -float(drag_gain_np[i]) * spd * v_obj
                 f_ext[2] += float(f_grav_z_np[i])
+                if self.cfg.name == "disc_slot":
+                    w_xy_np = d.qvel[v_adr + 3 : v_adr + 5]
+                    rq_np = d.qpos[p_adr + 3 : p_adr + 7]
+                    rq_norm = float(np.linalg.norm(rq_np))
+                    if np.all(np.isfinite(w_xy_np)) and rq_norm > 1e-6:
+                        qw, qx, qy, qz = rq_np / rq_norm
+                        nx = 2.0 * (qx * qz + qw * qy)
+                        ny = 2.0 * (qy * qz - qw * qx)
+                        nz_val = 1.0 - 2.0 * (qx * qx + qy * qy)
+                        nz_sgn = 1.0 if nz_val >= 0.0 else -1.0
+                        open_s = 1.0 if is_open_np[i] else 0.0
+                        v_h_sq = min(float(v_obj[0] * v_obj[0] + v_obj[1] * v_obj[1]), 25.0)
+                        lift_g = 0.088 * max(1.0 + 0.5 * float(rel_drag_np[i]), 0.5)
+                        f_ext[2] += open_s * lift_g * abs(nz_val) * v_h_sq
+                        air_g = open_s * min((spd * spd) / 9.0, 1.0)
+                        tau_dih = np.array([0.24 * ny * nz_sgn, -0.24 * nx * nz_sgn])
+                        w_clamped = np.clip(w_xy_np, -15.0, 15.0)
+                        d.xfrc_applied[self.proj_body_id, 3:5] = (
+                            air_g * tau_dih - (0.005 + 0.013 * air_g) * w_clamped
+                        )
                 d.xfrc_applied[self.proj_body_id, 0:3] = f_ext
 
                 mujoco.mj_step(self.mj_model, d)
@@ -891,24 +974,34 @@ class MJWarpBallisticEnv:
         Returns:
             Uint8 RGB image array of shape (height, width, 3).
         """
-        render_data = mujoco.MjData(self.mj_model)
+        vis_model = self.mj_model
+        if width >= 480:
+            if self._hd_render_model is None:
+                self._hd_render_model = load_hd_render_model(self.xml_path)
+            vis_model = self._hd_render_model
+
+        render_data = mujoco.MjData(vis_model)
         if self.use_mjwarp:
             qpos_np = wp.to_torch(self.mjw_data.qpos)[env_id].detach().cpu().numpy()
             qvel_np = wp.to_torch(self.mjw_data.qvel)[env_id].detach().cpu().numpy()
             render_data.qpos[:] = qpos_np
             render_data.qvel[:] = qvel_np
-            if self.mj_model.nmocap > self.target_mocap_id:
+            if vis_model.nmocap > self.target_mocap_id:
                 render_data.mocap_pos[self.target_mocap_id] = (
                     self.target_xyz[env_id].detach().cpu().numpy()
+                )
+                render_data.mocap_quat[self.target_mocap_id] = (
+                    self.target_quat[env_id].detach().cpu().numpy()
                 )
         else:
             src = self.cpu_datas[env_id]
             render_data.qpos[:] = src.qpos
             render_data.qvel[:] = src.qvel
-            if self.mj_model.nmocap > self.target_mocap_id:
+            if vis_model.nmocap > self.target_mocap_id:
                 render_data.mocap_pos[:] = src.mocap_pos
-        mujoco.mj_forward(self.mj_model, render_data)
+                render_data.mocap_quat[:] = src.mocap_quat
+        mujoco.mj_forward(vis_model, render_data)
 
-        with mujoco.Renderer(self.mj_model, height=height, width=width) as renderer:
+        with mujoco.Renderer(vis_model, height=height, width=width) as renderer:
             renderer.update_scene(render_data, camera=camera_name)
             return renderer.render().copy()

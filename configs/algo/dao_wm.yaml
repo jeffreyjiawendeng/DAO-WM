@@ -22,7 +22,7 @@ policy:
   vel_limit_margin: 0.92
   vel_reg_weight: 0.15
   action_smooth_weight: 0.005
-  orientation_loss_weight: 0.45
+  orientation_loss_weight: 0.20
   discount_gamma: 0.99
   td_lambda: 0.95
 
@@ -34,10 +34,10 @@ optim:
   adamw_lr: 3.0e-4
   weight_decay: 1.0e-4
   cotangent_clip_kappa: 3.0
-  high_lr_multiplier: 1.25
-  decay_trigger_sr: 0.75
-  decay_trigger_iter: 1400
-  decay_span_iters: 300
+  high_lr_multiplier: 1.35
+  decay_trigger_sr: 0.50
+  decay_trigger_iter: 650
+  decay_span_iters: 450
 
 context:
   use_context: true

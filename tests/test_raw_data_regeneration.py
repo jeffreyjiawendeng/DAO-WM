@@ -149,6 +149,7 @@ def test_mock_raw_data_plot_and_table_regeneration(tmp_path: Path) -> None:
         "tab1_main_benchmark.tex",
         "tab2_ood_perturbation.tex",
         "tab3_ablations_and_timing.tex",
+        "tab4_comprehensive_eval.tex",
     ):
         tex_file = tab_dir / tex_name
         assert tex_file.exists() and tex_file.stat().st_size > 100

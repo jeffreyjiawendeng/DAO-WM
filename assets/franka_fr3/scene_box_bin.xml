@@ -22,10 +22,11 @@
     <light name="key_light" pos="1.2 -1.6 2.8" dir="-0.2 0.45 -0.87" directional="true" diffuse="0.85 0.85 0.82" castshadow="true"/>
     <light name="fill_light" pos="2.4 1.8 2.2" dir="-0.5 -0.4 -0.75" directional="false" diffuse="0.35 0.38 0.45" castshadow="false"/>
 
-    <geom name="floor" type="plane" size="4.0 4.0 0.1" material="floor_mat" condim="3" friction="0.85 0.02 0.002"/>
+    <geom name="floor" type="plane" size="5.0 5.0 0.1" material="floor_mat" condim="3" friction="0.85 0.02 0.002"/>
 
-    <camera name="third_person" pos="1.05 -2.25 1.35" xyaxes="0.94 0.34 0 -0.14 0.39 0.91" fovy="44"/>
-    <camera name="side_profile" pos="1.15 -2.55 0.92" xyaxes="1 0 0 0 0.18 0.98" fovy="40"/>
+    <camera name="third_person" pos="-0.55 -2.70 1.70" xyaxes="0.8506 -0.5258 0.0000 0.1830 0.2960 0.9375" fovy="45"/>
+    <camera name="split_wide" pos="-0.90 -3.40 1.98" xyaxes="0.8506 -0.5258 0.0000 0.1830 0.2960 0.9375" fovy="58"/>
+    <camera name="side_profile" pos="1.15 -3.05 1.08" xyaxes="1 0 0 0 0.22 0.98" fovy="42"/>
     <camera name="behind_arm" pos="-0.95 -0.35 1.35" xyaxes="0.32 -0.95 0 0.38 0.13 0.92" fovy="48"/>
 
     <body name="projectile" pos="0.52 0.0 0.48">

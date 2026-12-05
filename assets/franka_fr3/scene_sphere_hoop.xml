@@ -22,10 +22,11 @@
     <light name="key_light" pos="1.2 -1.6 2.8" dir="-0.2 0.45 -0.87" directional="true" diffuse="0.85 0.85 0.82" castshadow="true"/>
     <light name="fill_light" pos="2.4 1.8 2.2" dir="-0.5 -0.4 -0.75" directional="false" diffuse="0.35 0.38 0.45" castshadow="false"/>
 
-    <geom name="floor" type="plane" size="4.0 4.0 0.1" material="floor_mat" condim="3" friction="0.8 0.01 0.001"/>
+    <geom name="floor" type="plane" size="5.0 5.0 0.1" material="floor_mat" condim="3" friction="0.8 0.01 0.001"/>
 
-    <camera name="third_person" pos="1.05 -2.25 1.35" xyaxes="0.94 0.34 0 -0.14 0.39 0.91" fovy="44"/>
-    <camera name="side_profile" pos="1.15 -2.55 0.92" xyaxes="1 0 0 0 0.18 0.98" fovy="40"/>
+    <camera name="third_person" pos="-0.55 -2.75 1.72" xyaxes="0.8506 -0.5258 0.0000 0.1830 0.2960 0.9375" fovy="45"/>
+    <camera name="split_wide" pos="-0.90 -3.45 2.00" xyaxes="0.8506 -0.5258 0.0000 0.1830 0.2960 0.9375" fovy="58"/>
+    <camera name="side_profile" pos="1.15 -3.10 1.10" xyaxes="1 0 0 0 0.22 0.98" fovy="42"/>
     <camera name="behind_arm" pos="-0.95 -0.35 1.35" xyaxes="0.32 -0.95 0 0.38 0.13 0.92" fovy="48"/>
 
     <body name="projectile" pos="0.52 0.0 0.48">
@@ -35,15 +36,23 @@
     </body>
 
     <body name="target_hoop" mocap="true" pos="1.65 0.0 0.55">
-      <site name="target_center" pos="0 0 0" size="0.012" rgba="0.1 0.9 0.7 0.7"/>
-      <geom name="hoop_seg0" type="capsule" fromto="0.215 0.000 0 0.152 0.152 0" size="0.015" material="hoop_mat"/>
-      <geom name="hoop_seg1" type="capsule" fromto="0.152 0.152 0 0.000 0.215 0" size="0.015" material="hoop_mat"/>
-      <geom name="hoop_seg2" type="capsule" fromto="0.000 0.215 0 -0.152 0.152 0" size="0.015" material="hoop_mat"/>
-      <geom name="hoop_seg3" type="capsule" fromto="-0.152 0.152 0 -0.215 0.000 0" size="0.015" material="hoop_mat"/>
-      <geom name="hoop_seg4" type="capsule" fromto="-0.215 0.000 0 -0.152 -0.152 0" size="0.015" material="hoop_mat"/>
-      <geom name="hoop_seg5" type="capsule" fromto="-0.152 -0.152 0 0.000 -0.215 0" size="0.015" material="hoop_mat"/>
-      <geom name="hoop_seg6" type="capsule" fromto="0.000 -0.215 0 0.152 -0.152 0" size="0.015" material="hoop_mat"/>
-      <geom name="hoop_seg7" type="capsule" fromto="0.152 -0.152 0 0.215 0.000 0" size="0.015" material="hoop_mat"/>
+      <site name="target_center" pos="0 0 0" size="0.012" group="4" rgba="0.1 0.9 0.7 0.7"/>
+      <geom name="hoop_seg00" type="capsule" fromto="0.2150 0.0000 0 0.1986 0.0823 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg01" type="capsule" fromto="0.1986 0.0823 0 0.1520 0.1520 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg02" type="capsule" fromto="0.1520 0.1520 0 0.0823 0.1986 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg03" type="capsule" fromto="0.0823 0.1986 0 0.0000 0.2150 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg04" type="capsule" fromto="0.0000 0.2150 0 -0.0823 0.1986 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg05" type="capsule" fromto="-0.0823 0.1986 0 -0.1520 0.1520 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg06" type="capsule" fromto="-0.1520 0.1520 0 -0.1986 0.0823 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg07" type="capsule" fromto="-0.1986 0.0823 0 -0.2150 0.0000 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg08" type="capsule" fromto="-0.2150 0.0000 0 -0.1986 -0.0823 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg09" type="capsule" fromto="-0.1986 -0.0823 0 -0.1520 -0.1520 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg10" type="capsule" fromto="-0.1520 -0.1520 0 -0.0823 -0.1986 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg11" type="capsule" fromto="-0.0823 -0.1986 0 0.0000 -0.2150 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg12" type="capsule" fromto="0.0000 -0.2150 0 0.0823 -0.1986 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg13" type="capsule" fromto="0.0823 -0.1986 0 0.1520 -0.1520 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg14" type="capsule" fromto="0.1520 -0.1520 0 0.1986 -0.0823 0" size="0.015" material="hoop_mat"/>
+      <geom name="hoop_seg15" type="capsule" fromto="0.1986 -0.0823 0 0.2150 0.0000 0" size="0.015" material="hoop_mat"/>
     </body>
   </worldbody>
 </mujoco>

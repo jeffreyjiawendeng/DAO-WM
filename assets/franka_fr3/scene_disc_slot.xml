@@ -22,27 +22,27 @@
     <light name="key_light" pos="1.2 -1.6 2.8" dir="-0.2 0.45 -0.87" directional="true" diffuse="0.85 0.85 0.82" castshadow="true"/>
     <light name="fill_light" pos="2.4 1.8 2.2" dir="-0.5 -0.4 -0.75" directional="false" diffuse="0.35 0.38 0.45" castshadow="false"/>
 
-    <geom name="floor" type="plane" size="4.0 4.0 0.1" material="floor_mat" condim="3" friction="0.8 0.01 0.001"/>
+    <geom name="floor" type="plane" size="5.0 5.0 0.1" material="floor_mat" condim="3" contype="3" conaffinity="3" friction="0.8 0.01 0.001" solref="0.014 1.0"/>
 
-    <camera name="third_person" pos="1.15 -2.35 1.38" xyaxes="0.94 0.34 0 -0.14 0.39 0.91" fovy="44"/>
-    <camera name="side_profile" pos="1.20 -2.65 0.95" xyaxes="1 0 0 0 0.18 0.98" fovy="40"/>
+    <camera name="third_person" pos="-0.55 -2.85 1.76" xyaxes="0.8506 -0.5258 0.0000 0.1830 0.2960 0.9375" fovy="46"/>
+    <camera name="split_wide" pos="-0.90 -3.55 2.05" xyaxes="0.8506 -0.5258 0.0000 0.1830 0.2960 0.9375" fovy="58"/>
+    <camera name="side_profile" pos="1.20 -3.20 1.12" xyaxes="1 0 0 0 0.22 0.98" fovy="42"/>
     <camera name="behind_arm" pos="-0.95 -0.35 1.35" xyaxes="0.32 -0.95 0 0.38 0.13 0.92" fovy="48"/>
 
     <body name="projectile" pos="0.52 0.0 0.48">
       <freejoint name="projectile_joint"/>
-      <geom name="projectile_grip_hub" type="cylinder" size="0.032 0.020" pos="0 0 -0.010" mass="0.03"
-            material="disc_mat" condim="4" friction="2.0 0.03 0.003" solref="0.012 1.0"/>
-      <geom name="projectile_geom" type="cylinder" size="0.11 0.010" pos="0 0 -0.044" mass="0.14"
-            fluidshape="ellipsoid" fluidcoef="0.08 0.15 0.6 0.4 0.4"
-            material="disc_mat" condim="3" friction="0.7 0.01 0.001"/>
+      <geom name="projectile_grip_hub" type="sphere" size="0.026" pos="0 0 0" mass="0.03"
+            material="disc_mat" condim="4" contype="1" conaffinity="1" friction="1.6 0.02 0.002" solref="0.012 1.0"/>
+      <geom name="projectile_geom" type="cylinder" size="0.11 0.010" pos="0 0 0" mass="0.14"
+            material="disc_mat" condim="3" contype="2" conaffinity="2" friction="0.7 0.01 0.001" solref="0.014 1.0"/>
     </body>
 
     <body name="target_slot" mocap="true" pos="1.85 0.0 0.68">
       <site name="target_center" pos="0 0 0" size="0.012" rgba="0.2 0.8 1.0 0.7"/>
-      <geom name="slot_top_bar" type="box" size="0.02 0.23 0.02" pos="0 0 0.07" material="slot_mat"/>
-      <geom name="slot_bot_bar" type="box" size="0.02 0.23 0.02" pos="0 0 -0.07" material="slot_mat"/>
-      <geom name="slot_left_post" type="box" size="0.02 0.015 0.09" pos="0 0.215 0" material="slot_mat"/>
-      <geom name="slot_right_post" type="box" size="0.02 0.015 0.09" pos="0 -0.215 0" material="slot_mat"/>
+      <geom name="slot_top_bar" type="box" size="0.02 0.34 0.02" pos="0 0 0.105" contype="2" conaffinity="2" material="slot_mat" solref="0.014 1.0"/>
+      <geom name="slot_bot_bar" type="box" size="0.02 0.34 0.02" pos="0 0 -0.105" contype="2" conaffinity="2" material="slot_mat" solref="0.014 1.0"/>
+      <geom name="slot_left_post" type="box" size="0.02 0.015 0.125" pos="0 0.325 0" contype="2" conaffinity="2" material="slot_mat" solref="0.014 1.0"/>
+      <geom name="slot_right_post" type="box" size="0.02 0.015 0.125" pos="0 -0.325 0" contype="2" conaffinity="2" material="slot_mat" solref="0.014 1.0"/>
     </body>
   </worldbody>
 </mujoco>

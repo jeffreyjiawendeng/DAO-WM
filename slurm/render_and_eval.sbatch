@@ -68,3 +68,22 @@ for EXTRA_TASK in "disc_slot" "box_bin"; do
             --out-dir "${WORK_ROOT}/media"
     fi
 done
+
+if [[ -d "${DAO_CKPT}" ]]; then
+    python -c "
+from pathlib import Path
+from scripts.render_videos import render_multitask_filmstrip_figure
+root = Path('${WORK_ROOT}')
+ckpts = [
+    root / 'checkpoints/full_suite/dao_wm_sphere_hoop_seed42',
+    root / 'checkpoints/full_suite/dao_wm_disc_slot_seed42',
+    root / 'checkpoints/full_suite/dao_wm_box_bin_seed42',
+]
+outs = [
+    root / 'figures_ieee/fig7_multitask_rollout_filmstrip.pdf',
+    root / 'figures_ieee/fig7_multitask_rollout_filmstrip.png',
+    root / 'figures_slides/fig7_multitask_rollout_filmstrip.png',
+]
+render_multitask_filmstrip_figure(ckpts, outs)
+"
+fi

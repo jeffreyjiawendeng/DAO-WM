@@ -1,0 +1,180 @@
+<mujocoinclude>
+  <default>
+    <default class="fr3">
+      <joint damping="0.2" frictionloss="0.05" armature="0.05"/>
+      <geom condim="3" contype="0" conaffinity="0" group="3"/>
+      <default class="fr3_visual">
+        <geom type="mesh" group="2" contype="0" conaffinity="0" mass="0"/>
+      </default>
+    </default>
+    <default class="fr3_finger">
+      <joint type="slide" damping="3.5" armature="0.01" range="0.0 0.04"/>
+      <geom condim="4" contype="1" conaffinity="1" group="3" friction="2.0 0.03 0.003" solref="0.012 1.0" solimp="0.95 0.99 0.001"/>
+    </default>
+  </default>
+
+  <asset>
+    <material name="fr3_white" rgba="0.96 0.97 0.98 1.0" specular="0.45" shininess="0.35"/>
+    <material name="fr3_off_white" rgba="0.90 0.92 0.93 1.0" specular="0.42" shininess="0.30"/>
+    <material name="fr3_black" rgba="0.18 0.19 0.21 1.0" specular="0.35" shininess="0.28"/>
+    <material name="fr3_gray" rgba="0.82 0.84 0.86 1.0" specular="0.50" shininess="0.40"/>
+    <material name="fr3_red" rgba="0.92 0.10 0.06 1.0" specular="0.50" shininess="0.40"/>
+    <material name="fr3_btn_green" rgba="0.10 0.58 0.12 1.0" specular="0.45" shininess="0.35"/>
+    <material name="fr3_btn_red" rgba="0.55 0.02 0.02 1.0" specular="0.45" shininess="0.35"/>
+    <material name="fr3_btn_blue" rgba="0.03 0.45 0.74 1.0" specular="0.45" shininess="0.35"/>
+
+    <mesh name="fr3_link0_0" file="meshes/link0_0.stl" smoothnormal="true"/>
+    <mesh name="fr3_link0_1" file="meshes/link0_1.stl" smoothnormal="true"/>
+    <mesh name="fr3_link0_2" file="meshes/link0_2.stl" smoothnormal="true"/>
+    <mesh name="fr3_link0_3" file="meshes/link0_3.stl" smoothnormal="true"/>
+    <mesh name="fr3_link0_4" file="meshes/link0_4.stl" smoothnormal="true"/>
+    <mesh name="fr3_link0_5" file="meshes/link0_5.stl" smoothnormal="true"/>
+    <mesh name="fr3_link0_6" file="meshes/link0_6.stl" smoothnormal="true"/>
+    <mesh name="fr3_link1_m" file="meshes/link1.stl" smoothnormal="true"/>
+    <mesh name="fr3_link2_m" file="meshes/link2.stl" smoothnormal="true"/>
+    <mesh name="fr3_link3_0" file="meshes/link3_0.stl" smoothnormal="true"/>
+    <mesh name="fr3_link3_1" file="meshes/link3_1.stl" smoothnormal="true"/>
+    <mesh name="fr3_link4_0" file="meshes/link4_0.stl" smoothnormal="true"/>
+    <mesh name="fr3_link4_1" file="meshes/link4_1.stl" smoothnormal="true"/>
+    <mesh name="fr3_link5_0" file="meshes/link5_0.stl" smoothnormal="true"/>
+    <mesh name="fr3_link5_1" file="meshes/link5_1.stl" smoothnormal="true"/>
+    <mesh name="fr3_link5_2" file="meshes/link5_2.stl" smoothnormal="true"/>
+    <mesh name="fr3_link6_0" file="meshes/link6_0.stl" smoothnormal="true"/>
+    <mesh name="fr3_link6_1" file="meshes/link6_1.stl" smoothnormal="true"/>
+    <mesh name="fr3_link6_2" file="meshes/link6_2.stl" smoothnormal="true"/>
+    <mesh name="fr3_link6_3" file="meshes/link6_3.stl" smoothnormal="true"/>
+    <mesh name="fr3_link6_4" file="meshes/link6_4.stl" smoothnormal="true"/>
+    <mesh name="fr3_link6_5" file="meshes/link6_5.stl" smoothnormal="true"/>
+    <mesh name="fr3_link6_6" file="meshes/link6_6.stl" smoothnormal="true"/>
+    <mesh name="fr3_link6_7" file="meshes/link6_7.stl" smoothnormal="true"/>
+    <mesh name="fr3_link7_0" file="meshes/link7_0.stl" smoothnormal="true"/>
+    <mesh name="fr3_link7_1" file="meshes/link7_1.stl" smoothnormal="true"/>
+    <mesh name="fr3_link7_2" file="meshes/link7_2.stl" smoothnormal="true"/>
+    <mesh name="fr3_link7_3" file="meshes/link7_3.stl" smoothnormal="true"/>
+    <mesh name="fr3_hand_0" file="meshes/hand_0.stl" smoothnormal="true"/>
+    <mesh name="fr3_hand_1" file="meshes/hand_1.stl" smoothnormal="true"/>
+    <mesh name="fr3_hand_2" file="meshes/hand_2.stl" smoothnormal="true"/>
+    <mesh name="fr3_hand_3" file="meshes/hand_3.stl" smoothnormal="true"/>
+    <mesh name="fr3_hand_4" file="meshes/hand_4.stl" smoothnormal="true"/>
+    <mesh name="fr3_finger_0" file="meshes/finger_0.stl" smoothnormal="true"/>
+    <mesh name="fr3_finger_1" file="meshes/finger_1.stl" smoothnormal="true"/>
+  </asset>
+
+  <worldbody>
+    <body name="fr3_link0" pos="0 0 0" childclass="fr3">
+      <inertial pos="-0.041 0.0 0.070" mass="2.90" diaginertia="0.012 0.015 0.010"/>
+      <geom class="fr3_visual" mesh="fr3_link0_0" material="fr3_black"/>
+      <geom class="fr3_visual" mesh="fr3_link0_1" material="fr3_white"/>
+      <geom class="fr3_visual" mesh="fr3_link0_2" material="fr3_white"/>
+      <geom class="fr3_visual" mesh="fr3_link0_3" material="fr3_white"/>
+      <geom class="fr3_visual" mesh="fr3_link0_4" material="fr3_white"/>
+      <geom class="fr3_visual" mesh="fr3_link0_5" material="fr3_red"/>
+      <geom class="fr3_visual" mesh="fr3_link0_6" material="fr3_black"/>
+      <geom name="fr3_base_geom" type="cylinder" size="0.075 0.055" pos="0 0 0.055"/>
+      <geom name="fr3_link0_col" type="capsule" fromto="0 0 0.08 0 0 0.16" size="0.060"/>
+
+      <body name="fr3_link1" pos="0 0 0.333">
+        <inertial pos="0.003 0.002 -0.070" mass="2.93" diaginertia="0.018 0.018 0.005"/>
+        <joint name="fr3_joint1" type="hinge" axis="0 0 1" range="-2.8973 2.8973"/>
+        <geom class="fr3_visual" mesh="fr3_link1_m" material="fr3_white"/>
+        <geom name="fr3_link1_col" type="capsule" fromto="0 0 -0.17 0 0 0.0" size="0.058"/>
+
+        <body name="fr3_link2" pos="0 0 0" quat="0.7071068 -0.7071068 0 0">
+          <inertial pos="-0.003 -0.028 0.003" mass="2.93" diaginertia="0.018 0.016 0.006"/>
+          <joint name="fr3_joint2" type="hinge" axis="0 0 1" range="-1.7628 1.7628"/>
+          <geom class="fr3_visual" mesh="fr3_link2_m" material="fr3_white"/>
+          <geom name="fr3_link2_col" type="capsule" fromto="0 0 0 0 -0.18 0" size="0.056"/>
+
+          <body name="fr3_link3" pos="0 -0.316 0" quat="0.7071068 0.7071068 0 0">
+            <inertial pos="0.027 0.039 -0.066" mass="2.24" diaginertia="0.014 0.014 0.005"/>
+            <joint name="fr3_joint3" type="hinge" axis="0 0 1" range="-2.8973 2.8973"/>
+            <geom class="fr3_visual" mesh="fr3_link3_0" material="fr3_white"/>
+            <geom class="fr3_visual" mesh="fr3_link3_1" material="fr3_black"/>
+            <geom name="fr3_link3_col" type="capsule" fromto="0 0 -0.14 0.0825 0 0" size="0.052"/>
+
+            <body name="fr3_link4" pos="0.0825 0 0" quat="0.7071068 0.7071068 0 0">
+              <inertial pos="-0.053 0.104 0.027" mass="2.61" diaginertia="0.015 0.013 0.006"/>
+              <joint name="fr3_joint4" type="hinge" axis="0 0 1" range="-3.0718 -0.0698"/>
+              <geom class="fr3_visual" mesh="fr3_link4_0" material="fr3_white"/>
+              <geom class="fr3_visual" mesh="fr3_link4_1" material="fr3_black"/>
+              <geom name="fr3_link4_col" type="capsule" fromto="0 0 0 -0.0825 0.18 0" size="0.050"/>
+
+              <body name="fr3_link5" pos="-0.0825 0.384 0" quat="0.7071068 -0.7071068 0 0">
+                <inertial pos="-0.001 0.041 -0.110" mass="2.32" diaginertia="0.022 0.020 0.004"/>
+                <joint name="fr3_joint5" type="hinge" axis="0 0 1" range="-2.8973 2.8973"/>
+                <geom class="fr3_visual" mesh="fr3_link5_0" material="fr3_white"/>
+                <geom class="fr3_visual" mesh="fr3_link5_1" material="fr3_white"/>
+                <geom class="fr3_visual" mesh="fr3_link5_2" material="fr3_black"/>
+                <geom name="fr3_link5_col" type="capsule" fromto="0 0 -0.20 0 0 0" size="0.045"/>
+
+                <body name="fr3_link6" pos="0 0 0" quat="0.7071068 0.7071068 0 0">
+                  <inertial pos="0.060 -0.014 -0.010" mass="1.81" diaginertia="0.005 0.006 0.004"/>
+                  <joint name="fr3_joint6" type="hinge" axis="0 0 1" range="-0.0175 3.7525"/>
+                  <geom class="fr3_visual" mesh="fr3_link6_0" material="fr3_btn_green"/>
+                  <geom class="fr3_visual" mesh="fr3_link6_1" material="fr3_white"/>
+                  <geom class="fr3_visual" mesh="fr3_link6_2" material="fr3_white"/>
+                  <geom class="fr3_visual" mesh="fr3_link6_3" material="fr3_gray"/>
+                  <geom class="fr3_visual" mesh="fr3_link6_4" material="fr3_btn_red"/>
+                  <geom class="fr3_visual" mesh="fr3_link6_5" material="fr3_white"/>
+                  <geom class="fr3_visual" mesh="fr3_link6_6" material="fr3_black"/>
+                  <geom class="fr3_visual" mesh="fr3_link6_7" material="fr3_btn_blue"/>
+                  <geom name="fr3_link6_col" type="capsule" fromto="0 0 0 0.088 0 0" size="0.042"/>
+
+                  <body name="fr3_link7" pos="0.088 0 0" quat="0.7071068 0.7071068 0 0">
+                    <inertial pos="0.010 0.004 0.062" mass="0.73" diaginertia="0.003 0.003 0.002"/>
+                    <joint name="fr3_joint7" type="hinge" axis="0 0 1" range="-2.8973 2.8973"/>
+                    <geom class="fr3_visual" mesh="fr3_link7_0" material="fr3_black"/>
+                    <geom class="fr3_visual" mesh="fr3_link7_1" material="fr3_white"/>
+                    <geom class="fr3_visual" mesh="fr3_link7_2" material="fr3_white"/>
+                    <geom class="fr3_visual" mesh="fr3_link7_3" material="fr3_black"/>
+                    <geom name="fr3_link7_col" type="cylinder" size="0.040 0.045" pos="0 0 0.050"/>
+
+                    <body name="fr3_hand" pos="0 0 0.107" quat="0.9238795 0 0 -0.3826834">
+                      <inertial pos="0 0 0.035" mass="0.65" diaginertia="0.0025 0.0025 0.0015"/>
+                      <geom class="fr3_visual" mesh="fr3_hand_0" material="fr3_off_white"/>
+                      <geom class="fr3_visual" mesh="fr3_hand_1" material="fr3_black"/>
+                      <geom class="fr3_visual" mesh="fr3_hand_2" material="fr3_black"/>
+                      <geom class="fr3_visual" mesh="fr3_hand_3" material="fr3_white"/>
+                      <geom class="fr3_visual" mesh="fr3_hand_4" material="fr3_off_white"/>
+                      <geom name="fr3_hand_palm" type="box" size="0.032 0.065 0.024" pos="0 0 0.028" contype="1" conaffinity="1" group="3"/>
+                      <site name="grasp_center" pos="0 0 0.103" size="0.006" group="4" rgba="0.1 0.8 0.4 0.5"/>
+                      <camera name="wrist_cam" pos="0.055 0 0.040" xyaxes="0 -1 0 0.35 0 0.94" fovy="62"/>
+
+                      <body name="fr3_leftfinger" pos="0 0.0 0.058" childclass="fr3_finger">
+                        <inertial pos="0 0.012 0.028" mass="0.05" diaginertia="0.0001 0.0001 0.00005"/>
+                        <joint name="fr3_finger_joint1" axis="0 1 0"/>
+                        <geom class="fr3_visual" mesh="fr3_finger_0" material="fr3_off_white"/>
+                        <geom class="fr3_visual" mesh="fr3_finger_1" material="fr3_black"/>
+                        <geom name="fr3_leftfinger_pad" type="box" size="0.014 0.007 0.034" pos="0 0.007 0.042"/>
+                      </body>
+
+                      <body name="fr3_rightfinger" pos="0 0.0 0.058" childclass="fr3_finger">
+                        <inertial pos="0 -0.012 0.028" mass="0.05" diaginertia="0.0001 0.0001 0.00005"/>
+                        <joint name="fr3_finger_joint2" axis="0 -1 0"/>
+                        <geom class="fr3_visual" mesh="fr3_finger_0" quat="0 0 0 1" material="fr3_off_white"/>
+                        <geom class="fr3_visual" mesh="fr3_finger_1" quat="0 0 0 1" material="fr3_black"/>
+                        <geom name="fr3_rightfinger_pad" type="box" size="0.014 0.007 0.034" pos="0 -0.007 0.042"/>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <motor name="act_joint1" joint="fr3_joint1" ctrlrange="-87.0 87.0"/>
+    <motor name="act_joint2" joint="fr3_joint2" ctrlrange="-87.0 87.0"/>
+    <motor name="act_joint3" joint="fr3_joint3" ctrlrange="-87.0 87.0"/>
+    <motor name="act_joint4" joint="fr3_joint4" ctrlrange="-87.0 87.0"/>
+    <motor name="act_joint5" joint="fr3_joint5" ctrlrange="-12.0 12.0"/>
+    <motor name="act_joint6" joint="fr3_joint6" ctrlrange="-12.0 12.0"/>
+    <motor name="act_joint7" joint="fr3_joint7" ctrlrange="-12.0 12.0"/>
+    <position name="act_finger1" joint="fr3_finger_joint1" kp="650.0" dampratio="1.0" ctrlrange="0.0 0.04"/>
+    <position name="act_finger2" joint="fr3_finger_joint2" kp="650.0" dampratio="1.0" ctrlrange="0.0 0.04"/>
+  </actuator>
+</mujocoinclude>

@@ -11,7 +11,11 @@ from torch import Tensor
 
 from dao_wm.envs.fr3_kinodynamics import FR3_DQ_MAX, apply_context_ablation_mask
 from dao_wm.models.actor_critic import ImaginedValueCritic, ResidualBallisticActor
-from dao_wm.models.world_model import DifferentiableWorldModel
+from dao_wm.models.world_model import (
+    DifferentiableWorldModel,
+    integrate_quaternion_rate,
+    smooth_normalize_quaternion,
+)
 
 
 def clip_cotangent_to_batch_median(
@@ -215,12 +219,28 @@ def compute_imagined_bptt_losses(
     obj_pos = pred_states[:, :, 16:19]
     obj_quat = pred_states[:, :, 19:23]
     obj_vel = pred_states[:, :, 23:26]
+    obj_ang_vel = pred_states[:, :, 26:29]
     arm_dq = pred_states[:, :, 7:14]
 
+    target_xyz = goal[:, :3]
+    if goal.shape[-1] >= 6:
+        plane_normal = goal[:, 3:6]
+    else:
+        plane_normal = torch.cat(
+            [torch.zeros_like(target_xyz[:, :2]), torch.ones_like(target_xyz[:, 2:3])],
+            dim=-1,
+        )
+    is_horiz_plane = (torch.abs(plane_normal[:, 2:3]) > 0.5).to(obj_pos.dtype)
+    is_disc_flight = (
+        (1.0 - is_horiz_plane) if goal.shape[-1] >= 6 else torch.zeros_like(is_horiz_plane)
+    )
+
     # Differentiable post-horizon ballistic flight continuation (28 steps = 0.56 s at 50 Hz)
-    # matching simulator dissipative drag & payload coupling for long-range throws.
+    # matching simulator dissipative drag, aerodynamic disc lift, and payload coupling.
     p_bal = obj_pos[:, -1]
     v_bal = obj_vel[:, -1]
+    q_bal = obj_quat[:, -1]
+    w_bal = obj_ang_vel[:, -1]
     ctx_eff = apply_context_ablation_mask(
         context,
         use_context=world_model.use_context,
@@ -233,38 +253,38 @@ def compute_imagined_bptt_losses(
         else torch.zeros_like(v_bal[:, :1])
     )
     bal_drag_c = 0.0110 + (0.0025 / 0.15) * torch.clamp(1.0 + 2.0 * drag_rel, min=0.0)
+    bal_lift_c = (0.088 / 0.17) * torch.clamp(1.0 + 0.5 * drag_rel, min=0.5) * is_disc_flight
     bal_gz = -9.81 * (1.0 + 0.45 * mass_rel)
     grav_vec = torch.cat([torch.zeros_like(v_bal[:, :2]), bal_gz], dim=-1)
 
     bal_pos_seq: list[Tensor] = []
     bal_vel_seq: list[Tensor] = []
+    bal_quat_seq: list[Tensor] = []
     for _ in range(28):
         above_floor = torch.sigmoid(35.0 * (p_bal[:, 2:3] - 0.04))
         spd = torch.sqrt(torch.sum(v_bal * v_bal, dim=-1, keepdim=True) + 1e-6)
-        v_next = v_bal + 0.02 * (grav_vec - bal_drag_c * spd * v_bal)
+        v_h_sq = torch.clamp(v_bal[:, 0:1] ** 2 + v_bal[:, 1:2] ** 2, max=25.0)
+        nz_b = torch.abs(1.0 - 2.0 * (q_bal[:, 1:2] ** 2 + q_bal[:, 2:3] ** 2))
+        a_lift = torch.cat([torch.zeros_like(v_bal[:, :2]), bal_lift_c * nz_b * v_h_sq], dim=-1)
+        v_next = v_bal + 0.02 * (grav_vec + a_lift - bal_drag_c * spd * v_bal)
         v_bal = above_floor * v_next
         p_bal = p_bal + 0.02 * v_bal
+        w_xy_damped = w_bal[:, :2] * 0.88
+        w_bal = above_floor * torch.cat([w_xy_damped, w_bal[:, 2:3]], dim=-1)
+        q_bal = smooth_normalize_quaternion(integrate_quaternion_rate(q_bal, w_bal, 0.02))
         bal_pos_seq.append(p_bal)
         bal_vel_seq.append(v_bal)
+        bal_quat_seq.append(q_bal)
 
     full_pos = torch.cat([obj_pos, torch.stack(bal_pos_seq, dim=1)], dim=1)
     full_vel = torch.cat([obj_vel, torch.stack(bal_vel_seq, dim=1)], dim=1)
-
-    target_xyz = goal[:, :3]
-    if goal.shape[-1] >= 6:
-        plane_normal = goal[:, 3:6]
-    else:
-        plane_normal = torch.cat(
-            [torch.zeros_like(target_xyz[:, :2]), torch.ones_like(target_xyz[:, 2:3])],
-            dim=-1,
-        )
+    full_quat = torch.cat([obj_quat, torch.stack(bal_quat_seq, dim=1)], dim=1)
 
     # Gate crossing attention strictly onto post-release aerial flight toward target radius.
     post_idx = min(13, max(1, cfg.horizon // 2))
     aerial_pos = full_pos[:, post_idx:, :]
     aerial_vel = full_vel[:, post_idx:, :]
 
-    is_horiz_plane = (torch.abs(plane_normal[:, 2:3]) > 0.5).to(full_pos.dtype)
     is_walled_bin = (
         is_horiz_plane.squeeze(-1) if goal.shape[-1] >= 6 else torch.zeros_like(target_xyz[:, 0])
     )
@@ -279,7 +299,13 @@ def compute_imagined_bptt_losses(
     r_targ = torch.sqrt(aim_xyz[:, 0:1] ** 2 + aim_xyz[:, 1:2] ** 2 + 1e-6)
     r_xy = torch.sqrt(aerial_pos[:, :, 0] ** 2 + aerial_pos[:, :, 1] ** 2 + 1e-6)
     flight_gate = torch.sigmoid(8.0 * (r_xy - torch.clamp(0.70 * r_targ, min=0.85)))
-    down_gate = is_horiz_plane * torch.sigmoid(-2.5 * aerial_vel[:, :, 2]) + (1.0 - is_horiz_plane)
+    airborne_gate = is_horiz_plane + (1.0 - is_horiz_plane) * torch.sigmoid(
+        20.0 * (aerial_pos[:, :, 2] - 0.14)
+    )
+    down_gate = (
+        is_horiz_plane * torch.sigmoid(-2.5 * aerial_vel[:, :, 2])
+        + (1.0 - is_horiz_plane) * airborne_gate
+    )
 
     plane_dist = torch.abs(
         torch.sum((aerial_pos - aim_xyz.unsqueeze(1)) * plane_normal.unsqueeze(1), dim=-1)
@@ -297,16 +323,19 @@ def compute_imagined_bptt_losses(
     soft_closest_pos = torch.sum(closest_weights.unsqueeze(-1) * aerial_pos, dim=1)
 
     inv_delta = 1.0 / max(cfg.huber_delta, 1e-4)
+    axis_w = torch.cat(
+        [
+            torch.ones_like(aim_xyz[:, :2]),
+            1.0 + 1.5 * is_disc_flight,
+        ],
+        dim=-1,
+    )
     crossing_huber = (
-        F.huber_loss(soft_crossing_pos, aim_xyz, reduction="none", delta=cfg.huber_delta).sum(
-            dim=-1
-        )
-        * inv_delta
-    )
+        F.huber_loss(soft_crossing_pos, aim_xyz, reduction="none", delta=cfg.huber_delta) * axis_w
+    ).sum(dim=-1) * inv_delta
     closest_huber = (
-        F.huber_loss(soft_closest_pos, aim_xyz, reduction="none", delta=cfg.huber_delta).sum(dim=-1)
-        * inv_delta
-    )
+        F.huber_loss(soft_closest_pos, aim_xyz, reduction="none", delta=cfg.huber_delta) * axis_w
+    ).sum(dim=-1) * inv_delta
     bin_speed_excess = is_walled_bin * torch.relu(
         torch.linalg.vector_norm(soft_crossing_vel[:, :2], dim=-1) - 3.4
     )
@@ -314,16 +343,20 @@ def compute_imagined_bptt_losses(
         0.75 * crossing_huber + 0.25 * closest_huber + 0.15 * bin_speed_excess**2
     )
 
-    # Smooth disc planar alignment loss 1 - (n_disc . e_z)^2 over post-release aerial horizon.
-    wm_post_len = max(1, cfg.horizon - post_idx)
-    wm_plane_d = plane_dist[:, :wm_post_len]
-    wm_attn = torch.softmax(-cfg.crossing_softmax_beta * wm_plane_d, dim=1)
-    qx, qy = obj_quat[:, post_idx:, 1], obj_quat[:, post_idx:, 2]
+    # Bounded planar alignment loss gated on reaching target neighborhood (prevents arm-freeze).
+    aerial_quat = full_quat[:, post_idx:, :]
+    qx, qy = aerial_quat[:, :, 1], aerial_quat[:, :, 2]
     nz_world = 1.0 - 2.0 * (qx * qx + qy * qy)
     orient_step_err = 1.0 - nz_world * nz_world
-    orient_loss_per_sample = cfg.orientation_loss_weight * (
-        0.75 * torch.sum(wm_attn * orient_step_err, dim=1)
-        + 0.25 * torch.mean(orient_step_err, dim=1)
+    cross_dist_det = torch.linalg.vector_norm(soft_crossing_pos.detach() - aim_xyz, dim=-1)
+    near_target_gate = torch.sigmoid(4.0 * (0.65 - cross_dist_det))
+    tumble_bounded = torch.tanh(
+        0.05 * torch.mean(torch.sum(obj_ang_vel[:, post_idx:, :2] ** 2, dim=-1), dim=1)
+    )
+    orient_loss_per_sample = (
+        cfg.orientation_loss_weight
+        * near_target_gate
+        * (0.80 * torch.sum(attn_weights * orient_step_err, dim=1) + 0.20 * tumble_bounded)
     )
 
     dq_max = torch.cat(
@@ -337,7 +370,8 @@ def compute_imagined_bptt_losses(
     vel_reg_step = cfg.vel_reg_weight * torch.sum(vel_excess * vel_excess, dim=-1)
     smooth_reg_step = cfg.action_smooth_weight * torch.sum(pred_diffs * pred_diffs, dim=-1)
     rel_tail_start = min(max(1, cfg.horizon - 4), 18)
-    release_hinge = 0.15 * torch.mean(
+    rel_w = 0.15 + 0.95 * is_disc_flight.squeeze(-1)
+    release_hinge = rel_w * torch.mean(
         F.softplus(0.70 - pred_acts[:, rel_tail_start:, 7], beta=5.0), dim=1
     )
     reg_loss_per_sample = torch.mean(vel_reg_step + smooth_reg_step, dim=1) + release_hinge

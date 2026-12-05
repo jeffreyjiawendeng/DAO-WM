@@ -243,4 +243,7 @@ warp_cache/
 *.parquet
 *.mp4
 *.sif
+*.tar.gz
+backup_*/
+MUJOCO_LOG.TXT
 

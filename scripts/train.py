@@ -44,7 +44,7 @@ def _compute_lr_multiplier(
     decay_start_iter: int | None,
     high_mult: float,
     span_iters: int,
-    low_mult: float = 0.5,
+    low_mult: float = 0.25,
 ) -> float:
     """Evaluate piecewise-linear learning rate multiplier from high_mult down to low_mult."""
     if decay_start_iter is None or iteration <= decay_start_iter:
@@ -209,20 +209,22 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
     obs = env.reset()
     total_env_steps = 0
     warmup_steps = max(seq_len + 4, env.cfg.episode_steps)
-    whip_amp_env = 0.55 + 0.45 * torch.rand(env.num_envs, device=dev)
+    amp_min = 0.76 if env.cfg.name == "disc_slot" else 0.55
+    amp_span = 1.0 - amp_min
+    whip_amp_env = amp_min + amp_span * torch.rand(env.num_envs, device=dev)
     yaw_env = (torch.rand(env.num_envs, device=dev) - 0.5) * 1.10
-    rel_step_env = torch.randint(12, 18, (env.num_envs,), device=dev)
+    rel_step_env = torch.randint(12, 17, (env.num_envs,), device=dev)
 
     def _exploratory_whip_action(cur_obs: dict[str, torch.Tensor]) -> torch.Tensor:
         g_xyz = cur_obs["goal"][:, :3]
         yaw_goal = torch.atan2(g_xyz[:, 1], g_xyz[:, 0])
-        yaw = torch.clamp(0.5 * yaw_goal + 0.5 * yaw_env, -0.95, 0.95)
+        yaw = torch.clamp(0.65 * yaw_goal + 0.35 * yaw_env, -0.95, 0.95)
         amp = whip_amp_env
         sc = env.step_count
         a_out = torch.zeros((env.num_envs, env.ACTION_DIM), device=dev)
         a_out[:, 0] = yaw
         is_windup = sc < 6
-        a5_whip = 0.45 if env.cfg.name == "disc_slot" else 0.94
+        a5_whip = 0.72 if env.cfg.name == "disc_slot" else 0.94
         a_out[:, 1] = torch.where(is_windup, -0.68 * amp, 0.88 * amp)
         a_out[:, 3] = torch.where(is_windup, -0.52 * amp, 0.95 * amp)
         a_out[:, 5] = torch.where(is_windup, -0.55 * amp, a5_whip * amp)
@@ -262,9 +264,9 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
         if torch.any(done):
             done_ids = torch.nonzero(done, as_tuple=False).squeeze(-1)
             next_obs = env.reset(done_ids)
-            whip_amp_env[done_ids] = 0.55 + 0.45 * torch.rand(done_ids.numel(), device=dev)
+            whip_amp_env[done_ids] = amp_min + amp_span * torch.rand(done_ids.numel(), device=dev)
             yaw_env[done_ids] = (torch.rand(done_ids.numel(), device=dev) - 0.5) * 1.10
-            rel_step_env[done_ids] = torch.randint(12, 18, (done_ids.numel(),), device=dev)
+            rel_step_env[done_ids] = torch.randint(12, 17, (done_ids.numel(),), device=dev)
         obs = next_obs
 
     k_elite = max(1, env.num_envs // 4)
@@ -361,6 +363,10 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
     warm_iters = min(40, max(1, max_iters_int // 4))
     graph_capture_iter = warm_iters + 5
 
+    best_sr = -1.0
+    best_err = float("inf")
+    saved_any_ckpt = False
+
     t_start_wall = time.perf_counter()
     for iteration in range(1, max_iters_int + 1):
         t_iter0 = time.perf_counter()
@@ -371,12 +377,13 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
         lr_mult = _compute_lr_multiplier(iteration, decay_start_iter, high_mult, decay_span)
         actor_opt.set_lr_multiplier(lr_mult)
 
-        # Collect 4 parallel environment steps per learner update; reserve top 85% envs for
-        # pure policy rollouts (used for rolling_sr) and 15% for replay boundary coverage.
-        n_pure = max(1, int(0.85 * env.num_envs))
+        # Collect 4 parallel environment steps per learner update; reserve top 88% envs for
+        # pure policy rollouts (used for rolling_sr) and 12% for permanent replay coverage
+        # so the world model never forgets out-of-tube dynamics after cur_sr rises.
+        n_pure = max(1, int(0.88 * env.num_envs))
         for _ in range(4):
             with torch.no_grad():
-                expl_std = max(0.008, 0.035 * max(0.0, 1.0 - cur_sr))
+                expl_std = max(0.010, 0.035 * max(0.0, 1.0 - cur_sr))
                 noise = expl_std * torch.randn((env.num_envs, env.ACTION_DIM), device=dev)
                 noise[:, 7] *= 0.30
                 pol_act = torch.clamp(
@@ -385,9 +392,17 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
                     -1.0,
                     1.0,
                 )
-                if cur_sr < 0.45 and n_pure < env.num_envs:
-                    whip_act = _exploratory_whip_action(obs)
-                    act = torch.cat([pol_act[:n_pure], whip_act[n_pure:]], dim=0)
+                if n_pure < env.num_envs:
+                    n_rem = env.num_envs - n_pure
+                    n_whip = max(1, n_rem // 2)
+                    whip_act = _exploratory_whip_action(obs)[n_pure : n_pure + n_whip]
+                    wide_pol = torch.clamp(
+                        pol_act[n_pure + n_whip :]
+                        + 0.12 * torch.randn((n_rem - n_whip, env.ACTION_DIM), device=dev),
+                        -1.0,
+                        1.0,
+                    )
+                    act = torch.cat([pol_act[:n_pure], whip_act, wide_pol], dim=0)
                 else:
                     act = pol_act
             next_obs, reward, done, info = env.step(act)
@@ -412,9 +427,11 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
                     )
                     rolling_err.append(float(info["landing_error_cm"][pure_done].mean().item()))
                 next_obs = env.reset(done_ids)
-                whip_amp_env[done_ids] = 0.55 + 0.45 * torch.rand(done_ids.numel(), device=dev)
+                whip_amp_env[done_ids] = amp_min + amp_span * torch.rand(
+                    done_ids.numel(), device=dev
+                )
                 yaw_env[done_ids] = (torch.rand(done_ids.numel(), device=dev) - 0.5) * 1.10
-                rel_step_env[done_ids] = torch.randint(12, 18, (done_ids.numel(),), device=dev)
+                rel_step_env[done_ids] = torch.randint(12, 17, (done_ids.numel(),), device=dev)
             obs = next_obs
 
         if iteration <= warm_iters:
@@ -450,14 +467,22 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
                 actor_opt.step()
             if iteration == warm_iters:
                 actor_ema.ema.load_state_dict(online_actor.state_dict())
+                rolling_sr.clear()
+                rolling_err.clear()
             else:
                 actor_ema.update_ema()
+            del wm_loss, l1, lk, pred_a, bc_loss
         elif use_cuda_graph and iteration == graph_capture_iter:
-            # Warm up cuBLAS, constant caches, and custom autograd workspaces before capture.
+            # Reset `.grad` buffers once so AccumulateGrad autograd sinks bind to `warmup_stream`
+            # rather than the default legacy stream (prevents stream-capture mismatch on WDDM/CUDA).
+            wm_opt.zero_grad(set_to_none=True)
+            actor_opt.zero_grad(set_to_none=True)
+            critic_opt.zero_grad(set_to_none=True)
+            torch.cuda.synchronize()
             warmup_stream = torch.cuda.Stream()
             warmup_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(warmup_stream):
-                for _ in range(2):
+                for _ in range(3):
                     _learner_step()
             torch.cuda.current_stream().wait_stream(warmup_stream)
             torch.cuda.synchronize()
@@ -467,7 +492,7 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
                     _learner_step()
                 torch.cuda.synchronize()
                 captured_graph = candidate_graph
-            except RuntimeError:
+            except Exception:
                 captured_graph = None
                 use_cuda_graph = False
                 torch.cuda.synchronize()
@@ -503,11 +528,33 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
                 flush=True,
             )
 
-        if iteration % ckpt_interval == 0 or iteration == max_iters_int:
-            _save_dao_wm_checkpoints(out_dir, world_model, actor_ema, critic, metadata)
+        if (
+            iteration % log_interval == 0
+            or iteration % ckpt_interval == 0
+            or iteration == max_iters_int
+        ):
+            if iteration <= warm_iters + 35:
+                _save_dao_wm_checkpoints(out_dir, world_model, actor_ema, critic, metadata)
+                saved_any_ckpt = True
+            elif rolling_sr:
+                cur_mean_sr = float(statistics.mean(rolling_sr))
+                cur_mean_err = float(statistics.mean(rolling_err))
+                is_better = (
+                    (cur_mean_sr > best_sr + 0.005)
+                    or (cur_mean_sr >= best_sr - 0.015 and cur_mean_err < best_err)
+                    or (best_sr < 0.10 and cur_mean_err < best_err - 2.0)
+                )
+                if not saved_any_ckpt or is_better:
+                    best_sr = max(best_sr, cur_mean_sr)
+                    best_err = min(best_err, cur_mean_err)
+                    _save_dao_wm_checkpoints(out_dir, world_model, actor_ema, critic, metadata)
+                    saved_any_ckpt = True
 
         if elapsed_gpu_h >= max_gpu_hours:
-            _save_dao_wm_checkpoints(out_dir, world_model, actor_ema, critic, metadata)
+            cur_mean_sr = float(statistics.mean(rolling_sr)) if rolling_sr else 0.0
+            cur_mean_err = float(statistics.mean(rolling_err)) if rolling_err else 100.0
+            if not saved_any_ckpt or cur_mean_sr >= best_sr - 0.01:
+                _save_dao_wm_checkpoints(out_dir, world_model, actor_ema, critic, metadata)
             logger.flush()
             break
 

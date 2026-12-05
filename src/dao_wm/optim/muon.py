@@ -141,11 +141,13 @@ class HybridMuonAdamW(Optimizer):
                     buf: Tensor = state["momentum_buffer"]
                     buf.lerp_(g, 1.0 - mom)
                     g_nesterov = g.lerp(buf, mom)
+                    g_frob = torch.linalg.matrix_norm(g_nesterov, ord="fro", keepdim=True)
+                    trust_gate = torch.tanh(g_frob / 1e-4).to(p.dtype)
                     ortho = zeropower_via_newtonschulz5(g_nesterov, steps=ns_steps)
                     aspect_scale = max(1.0, p.shape[0] / max(1, p.shape[1])) ** 0.5
-                    eff_lr = self.lr_multiplier.to(p.device, p.dtype) * base_lr
+                    eff_lr = self.lr_multiplier.to(p.device, p.dtype) * base_lr * trust_gate
                     if wd > 0.0:
-                        p.mul_(1.0 - eff_lr * wd)
+                        p.mul_(1.0 - self.lr_multiplier.to(p.device, p.dtype) * base_lr * wd)
                     p.add_(ortho * (-eff_lr * aspect_scale))
             else:
                 beta1, beta2 = group["betas"]

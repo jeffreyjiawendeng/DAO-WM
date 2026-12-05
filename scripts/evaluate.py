@@ -291,10 +291,15 @@ def main() -> None:
         env = MJWarpBallisticEnv(env_cfg)
 
         if condition == "nominal":
-            traj_path = args["traj_out"] or (
-                args["raw_out"].parent / f"trajectories_{algo_label}_{task_name}.npz"
+            import shutil
+
+            seed_traj_path = args["traj_out"] or (
+                args["raw_out"].parent / f"trajectories_{algo_label}_{task_name}_seed{seed}.npz"
             )
-            _record_dense_trajectories(env, algo_family, policy, wm, traj_path)
+            _record_dense_trajectories(env, algo_family, policy, wm, seed_traj_path)
+            if args["traj_out"] is None and seed == 42:
+                canon_path = args["raw_out"].parent / f"trajectories_{algo_label}_{task_name}.npz"
+                shutil.copyfile(seed_traj_path, canon_path)
 
         collected = 0
         while collected < eval_episodes:

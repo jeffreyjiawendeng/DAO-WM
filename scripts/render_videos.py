@@ -14,7 +14,11 @@ import torch
 import yaml
 from safetensors.torch import load_file
 
-from dao_wm.envs.mjwarp_env import MJWarpBallisticEnv, env_config_from_dict
+from dao_wm.envs.mjwarp_env import (
+    MJWarpBallisticEnv,
+    env_config_from_dict,
+    load_hd_render_model,
+)
 from dao_wm.models.actor_critic import GaussianPPOActorCritic, ResidualBallisticActor
 from dao_wm.models.world_model import DifferentiableWorldModel
 from dao_wm.utils.seeding import seed_everything
@@ -133,49 +137,95 @@ def _load_checkpoint_bundle(
     return "ppo", meta, ppo_pol, None
 
 
+def _sync_hd_data(
+    src_data: mujoco.MjData, hd_model: mujoco.MjModel, hd_data: mujoco.MjData
+) -> None:
+    """Copy joint state and mocap target pose into the high-poly visual MjData."""
+    hd_data.qpos[:] = src_data.qpos
+    hd_data.qvel[:] = src_data.qvel
+    if hd_model.nmocap > 0:
+        hd_data.mocap_pos[:] = src_data.mocap_pos
+        hd_data.mocap_quat[:] = src_data.mocap_quat
+    mujoco.mj_forward(hd_model, hd_data)
+
+
 def render_policy_rollout_mp4(
     ckpt_dir: Path,
     out_mp4: Path,
-    episodes: int = 5,
+    episodes: int = 6,
     width: int = 1920,
     height: int = 1080,
     camera: str = "third_person",
     overlay_imagined: bool = True,
-    include_wrist_pip: bool = True,
+    include_wrist_pip: bool = False,
+    pre_hold_sec: float = 1.0,
+    post_hold_sec: float = 0.6,
 ) -> Path:
-    """Render 60 FPS H.264 MP4 video of policy rollouts with trajectory ribbon and wrist PIP."""
+    """Render 60 FPS H.264 MP4 rollout across multiple target sites in one continuous shot."""
     seed_everything(42)
     algo_family, meta, policy, wm = _load_checkpoint_bundle(ckpt_dir)
     env_cfg = env_config_from_dict(meta["env"], num_envs=1, device="cpu", seed=2026)
     env = MJWarpBallisticEnv(env_cfg)
+    hd_model = load_hd_render_model(env.xml_path)
+    hd_data = mujoco.MjData(hd_model)
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     pip_w, pip_h = width // 4, height // 4
+    pre_frames = max(0, int(round(pre_hold_sec * 60.0)))
+    post_frames = max(0, int(round(post_hold_sec * 60.0)))
 
     with (
-        imageio.get_writer(str(out_mp4), fps=60, codec="libx264", quality=8) as writer,
-        mujoco.Renderer(env.mj_model, height=height, width=width) as main_renderer,
-        mujoco.Renderer(env.mj_model, height=pip_h, width=pip_w) as pip_renderer,
+        imageio.get_writer(
+            str(out_mp4), fps=60, codec="libx264", quality=8, macro_block_size=8
+        ) as writer,
+        mujoco.Renderer(hd_model, height=height, width=width) as main_renderer,
+        mujoco.Renderer(hd_model, height=pip_h, width=pip_w) as pip_renderer,
     ):
         for _ in range(episodes):
             obs = env.reset()
             trail_xyz: list[np.ndarray] = []
 
-            # Roll out open-loop imagined arc from t=0 if world model is present.
+            # Roll out closed-loop imagined arc from t=0 if world model is present.
             imag_xyz = np.zeros((0, 3), dtype=np.float32)
             if overlay_imagined and wm is not None and algo_family == "dao_wm":
                 with torch.no_grad():
                     s_im = obs["state"].clone()
                     pa_im = obs["prev_action"].clone()
                     pts = []
-                    for _ in range(32):
+                    for _ in range(48):
                         a_im = policy(s_im, obs["goal"], obs["context"], pa_im)
                         s_im = wm(s_im, a_im, obs["context"])
                         pa_im = a_im
-                        pts.append(s_im[0, 16:19].numpy())
+                        p_im = s_im[0, 16:19].numpy()
+                        pts.append(p_im)
+                        if len(pts) > 16 and p_im[2] < 0.04:
+                            break
                     imag_xyz = np.stack(pts, axis=0)
 
-            for _ in range(env.cfg.episode_steps):
+            # 1. Pre-throw still buffer: show relocated target & fade in planned trajectory arc.
+            _sync_hd_data(env.cpu_datas[0], hd_model, hd_data)
+            main_renderer.update_scene(hd_data, camera=camera)
+            still_base = main_renderer.render().copy()
+            imag_px0 = (
+                _project_world_to_pixel(hd_model, hd_data, camera, imag_xyz, width, height)
+                if len(imag_xyz) > 0
+                else []
+            )
+            for pf in range(pre_frames):
+                hold_f = still_base.copy()
+                if len(imag_px0) > 0 and pf >= pre_frames // 3:
+                    fade = min(1.0, float(pf - pre_frames // 3) / max(1.0, pre_frames * 0.4))
+                    hold_f = _draw_circle_overlay(
+                        hold_f, imag_px0, (86, 180, 233), radius=5, alpha=0.52 * fade
+                    )
+                if include_wrist_pip:
+                    pip_renderer.update_scene(hd_data, camera="wrist_cam")
+                    hold_f[24 : 24 + pip_h, width - pip_w - 24 : width - 24] = pip_renderer.render()
+                writer.append_data(hold_f)
+
+            # 2. Active throw rollout paced to true 1.0x real-time (50 Hz physics -> 60 FPS video).
+            last_frame = still_base
+            for step_i in range(env.cfg.episode_steps):
                 with torch.no_grad():
                     if algo_family == "dao_wm":
                         act = policy(obs["state"], obs["goal"], obs["context"], obs["prev_action"])
@@ -184,34 +234,43 @@ def render_policy_rollout_mp4(
                             obs["state"], obs["goal"], obs["context"], obs["prev_action"]
                         )
                 obs, _, _, _ = env.step(act)
-                trail_xyz.append(obs["state"][0, 16:19].numpy().copy())
+                cur_p = obs["state"][0, 16:19].numpy().copy()
+                if step_i <= 16 or cur_p[2] >= 0.035:
+                    trail_xyz.append(cur_p)
 
-                d = env.cpu_datas[0]
-                main_renderer.update_scene(d, camera=camera)
+                _sync_hd_data(env.cpu_datas[0], hd_model, hd_data)
+                main_renderer.update_scene(hd_data, camera=camera)
                 frame = main_renderer.render().copy()
-
-                if len(trail_xyz) > 1:
-                    trail_px = _project_world_to_pixel(
-                        env.mj_model, d, camera, np.stack(trail_xyz, axis=0), width, height
-                    )
-                    frame = _draw_circle_overlay(
-                        frame, trail_px, (20, 210, 145), radius=4, alpha=0.7
-                    )
 
                 if len(imag_xyz) > 0:
                     imag_px = _project_world_to_pixel(
-                        env.mj_model, d, camera, imag_xyz, width, height
+                        hd_model, hd_data, camera, imag_xyz, width, height
                     )
                     frame = _draw_circle_overlay(
-                        frame, imag_px, (86, 180, 233), radius=5, alpha=0.5
+                        frame, imag_px, (86, 180, 233), radius=5, alpha=0.45
+                    )
+
+                if len(trail_xyz) > 1:
+                    trail_px = _project_world_to_pixel(
+                        hd_model, hd_data, camera, np.stack(trail_xyz, axis=0), width, height
+                    )
+                    frame = _draw_circle_overlay(
+                        frame, trail_px, (20, 215, 145), radius=5, alpha=0.80
                     )
 
                 if include_wrist_pip:
-                    pip_renderer.update_scene(d, camera="wrist_cam")
+                    pip_renderer.update_scene(hd_data, camera="wrist_cam")
                     pip_img = pip_renderer.render()
                     frame[24 : 24 + pip_h, width - pip_w - 24 : width - 24] = pip_img
 
                 writer.append_data(frame)
+                if step_i % 5 == 4:
+                    writer.append_data(frame)
+                last_frame = frame
+
+            # 3. Post-landing settle hold before switching target to next 3D coordinate.
+            for _ in range(post_frames):
+                writer.append_data(last_frame)
 
     return out_mp4
 
@@ -220,9 +279,11 @@ def render_split_screen_comparison_mp4(
     ppo_ckpt: Path,
     dao_ckpt: Path,
     out_mp4: Path,
-    episodes: int = 5,
+    episodes: int = 6,
     width: int = 1920,
     height: int = 1080,
+    pre_hold_sec: float = 1.0,
+    post_hold_sec: float = 0.6,
 ) -> Path:
     """Render synchronized side-by-side split-screen comparison (Left: PPO, Right: DAO-WM)."""
     _, ppo_meta, ppo_pol, _ = _load_checkpoint_bundle(ppo_ckpt)
@@ -234,18 +295,44 @@ def render_split_screen_comparison_mp4(
     env_dao = MJWarpBallisticEnv(
         env_config_from_dict(dao_meta["env"], num_envs=1, device="cpu", seed=314)
     )
+    hd_mod_l = load_hd_render_model(env_ppo.xml_path)
+    hd_dat_l = mujoco.MjData(hd_mod_l)
+    hd_mod_r = load_hd_render_model(env_dao.xml_path)
+    hd_dat_r = mujoco.MjData(hd_mod_r)
 
+    split_cam = (
+        "split_wide"
+        if mujoco.mj_name2id(hd_mod_r, mujoco.mjtObj.mjOBJ_CAMERA, "split_wide") >= 0
+        else "third_person"
+    )
     half_w = width // 2
+    pre_frames = max(0, int(round(pre_hold_sec * 60.0)))
+    post_frames = max(0, int(round(post_hold_sec * 60.0)))
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     with (
-        imageio.get_writer(str(out_mp4), fps=60, codec="libx264", quality=8) as writer,
-        mujoco.Renderer(env_ppo.mj_model, height=height, width=half_w) as ren_l,
-        mujoco.Renderer(env_dao.mj_model, height=height, width=half_w) as ren_r,
+        imageio.get_writer(
+            str(out_mp4), fps=60, codec="libx264", quality=8, macro_block_size=8
+        ) as writer,
+        mujoco.Renderer(hd_mod_l, height=height, width=half_w) as ren_l,
+        mujoco.Renderer(hd_mod_r, height=height, width=half_w) as ren_r,
     ):
         for _ in range(episodes):
             obs_l = env_ppo.reset()
             obs_r = env_dao.reset()
-            for _ in range(env_dao.cfg.episode_steps):
+            trail_l: list[np.ndarray] = []
+            trail_r: list[np.ndarray] = []
+
+            _sync_hd_data(env_ppo.cpu_datas[0], hd_mod_l, hd_dat_l)
+            _sync_hd_data(env_dao.cpu_datas[0], hd_mod_r, hd_dat_r)
+            ren_l.update_scene(hd_dat_l, camera=split_cam)
+            ren_r.update_scene(hd_dat_r, camera=split_cam)
+            still_comb = np.concatenate([ren_l.render(), ren_r.render()], axis=1)
+            still_comb[:, half_w - 2 : half_w + 2] = 240
+            for _ in range(pre_frames):
+                writer.append_data(still_comb)
+
+            last_comb = still_comb
+            for step_i in range(env_dao.cfg.episode_steps):
                 with torch.no_grad():
                     act_l = ppo_pol.act_deterministic(
                         obs_l["state"], obs_l["goal"], obs_l["context"], obs_l["prev_action"]
@@ -256,24 +343,210 @@ def render_split_screen_comparison_mp4(
                 obs_l, _, _, _ = env_ppo.step(act_l)
                 obs_r, _, _, _ = env_dao.step(act_r)
 
-                ren_l.update_scene(env_ppo.cpu_datas[0], camera="third_person")
-                ren_r.update_scene(env_dao.cpu_datas[0], camera="third_person")
-                left_f = ren_l.render()
-                right_f = ren_r.render()
+                pl = obs_l["state"][0, 16:19].numpy().copy()
+                pr = obs_r["state"][0, 16:19].numpy().copy()
+                if step_i <= 16 or pl[2] >= 0.035:
+                    trail_l.append(pl)
+                if step_i <= 16 or pr[2] >= 0.035:
+                    trail_r.append(pr)
+
+                _sync_hd_data(env_ppo.cpu_datas[0], hd_mod_l, hd_dat_l)
+                _sync_hd_data(env_dao.cpu_datas[0], hd_mod_r, hd_dat_r)
+                ren_l.update_scene(hd_dat_l, camera=split_cam)
+                ren_r.update_scene(hd_dat_r, camera=split_cam)
+                left_f = ren_l.render().copy()
+                right_f = ren_r.render().copy()
+                if len(trail_l) > 1:
+                    px_l = _project_world_to_pixel(
+                        hd_mod_l,
+                        hd_dat_l,
+                        split_cam,
+                        np.stack(trail_l, axis=0),
+                        half_w,
+                        height,
+                    )
+                    left_f = _draw_circle_overlay(
+                        left_f, px_l, (230, 120, 40), radius=4, alpha=0.75
+                    )
+                if len(trail_r) > 1:
+                    px_r = _project_world_to_pixel(
+                        hd_mod_r,
+                        hd_dat_r,
+                        split_cam,
+                        np.stack(trail_r, axis=0),
+                        half_w,
+                        height,
+                    )
+                    right_f = _draw_circle_overlay(
+                        right_f, px_r, (20, 215, 145), radius=4, alpha=0.80
+                    )
+
                 combined = np.concatenate([left_f, right_f], axis=1)
                 combined[:, half_w - 2 : half_w + 2] = 240
                 _ = dao_wm
                 writer.append_data(combined)
+                if step_i % 5 == 4:
+                    writer.append_data(combined)
+                last_comb = combined
+
+            for _ in range(post_frames):
+                writer.append_data(last_comb)
     return out_mp4
 
 
+def render_multitask_filmstrip_figure(
+    ckpt_dirs: list[Path],
+    out_paths: list[Path],
+    width: int = 1280,
+    height: int = 720,
+) -> list[Path]:
+    """Render a 3-row x 4-phase HD keyframe filmstrip (PDF/PNG) for the IEEE paper teaser."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    valid_ckpts = [p for p in ckpt_dirs if p.exists() and (p / "run_metadata.yaml").exists()]
+    if not valid_ckpts:
+        return []
+
+    task_labels = {
+        "sphere_hoop": "Sphere Hoop",
+        "disc_slot": "Aerodynamic Disc",
+        "box_bin": "Compliant Box",
+    }
+    plt.rcParams.update(
+        {
+            "font.family": "serif",
+            "font.serif": ["Times New Roman", "DejaVu Serif"],
+            "font.size": 7.5,
+        }
+    )
+    phase_titles = (
+        "(a) Pre-Throw Plan",
+        "(b) Whip & Release",
+        "(c) Aerial Flight",
+        "(d) Target Entry",
+    )
+    nrows = len(valid_ckpts)
+    fig, axes = plt.subplots(nrows, 4, figsize=(7.16, 1.38 * nrows))
+    if nrows == 1:
+        axes = np.expand_dims(axes, axis=0)
+
+    for row_i, ckpt in enumerate(valid_ckpts):
+        seed_everything(42)
+        algo_family, meta, policy, wm = _load_checkpoint_bundle(ckpt)
+        t_name = str(meta.get("task", "sphere_hoop"))
+        env = MJWarpBallisticEnv(
+            env_config_from_dict(meta["env"], num_envs=1, device="cpu", seed=42)
+        )
+        hd_model = load_hd_render_model(env.xml_path)
+        hd_data = mujoco.MjData(hd_model)
+        obs = env.reset()
+
+        imag_xyz = np.zeros((0, 3), dtype=np.float32)
+        if wm is not None and algo_family == "dao_wm":
+            with torch.no_grad():
+                s_im, pa_im = obs["state"].clone(), obs["prev_action"].clone()
+                pts = []
+                for _ in range(48):
+                    a_im = policy(s_im, obs["goal"], obs["context"], pa_im)
+                    s_im = wm(s_im, a_im, obs["context"])
+                    pa_im = a_im
+                    pts.append(s_im[0, 16:19].numpy())
+                imag_xyz = np.stack(pts, axis=0)
+
+        snaps: dict[int, np.ndarray] = {}
+        trail_xyz: list[np.ndarray] = []
+        capture_steps = (0, 14, 26, 40)
+
+        with mujoco.Renderer(hd_model, height=height, width=width) as ren:
+            _sync_hd_data(env.cpu_datas[0], hd_model, hd_data)
+            ren.update_scene(hd_data, camera="third_person")
+            f0 = ren.render().copy()
+            if len(imag_xyz) > 0:
+                px0 = _project_world_to_pixel(
+                    hd_model, hd_data, "third_person", imag_xyz, width, height
+                )
+                f0 = _draw_circle_overlay(f0, px0, (86, 180, 233), radius=4, alpha=0.55)
+            snaps[0] = f0
+
+            for step_i in range(1, 45):
+                with torch.no_grad():
+                    act = (
+                        policy(obs["state"], obs["goal"], obs["context"], obs["prev_action"])
+                        if algo_family == "dao_wm"
+                        else policy.act_deterministic(
+                            obs["state"], obs["goal"], obs["context"], obs["prev_action"]
+                        )
+                    )
+                obs, _, _, _ = env.step(act)
+                cur_p = obs["state"][0, 16:19].numpy().copy()
+                if step_i <= 16 or cur_p[2] >= 0.035:
+                    trail_xyz.append(cur_p)
+
+                if step_i in capture_steps:
+                    _sync_hd_data(env.cpu_datas[0], hd_model, hd_data)
+                    ren.update_scene(hd_data, camera="third_person")
+                    fr = ren.render().copy()
+                    if len(imag_xyz) > 0:
+                        px_im = _project_world_to_pixel(
+                            hd_model, hd_data, "third_person", imag_xyz, width, height
+                        )
+                        fr = _draw_circle_overlay(fr, px_im, (86, 180, 233), radius=4, alpha=0.42)
+                    if len(trail_xyz) > 1:
+                        px_tr = _project_world_to_pixel(
+                            hd_model,
+                            hd_data,
+                            "third_person",
+                            np.stack(trail_xyz, axis=0),
+                            width,
+                            height,
+                        )
+                        fr = _draw_circle_overlay(fr, px_tr, (20, 215, 145), radius=4, alpha=0.85)
+                    snaps[step_i] = fr
+
+        for col_j, st_k in enumerate(capture_steps):
+            ax = axes[row_i, col_j]
+            img = snaps[st_k]
+            # Subtle studio center-crop to zoom slightly onto robot + target for print legibility.
+            ch0, ch1 = int(0.10 * height), int(0.92 * height)
+            cw0, cw1 = int(0.06 * width), int(0.88 * width)
+            ax.imshow(img[ch0:ch1, cw0:cw1])
+            ax.set_xticks([])
+            ax.set_yticks([])
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+            if row_i == 0:
+                ax.set_title(phase_titles[col_j], fontsize=7.5, fontweight="bold", pad=3)
+            if col_j == 0:
+                ax.set_ylabel(
+                    task_labels.get(t_name, t_name),
+                    fontsize=7.5,
+                    fontweight="bold",
+                    labelpad=4,
+                )
+
+    fig.subplots_adjust(wspace=0.03, hspace=0.05)
+    written: list[Path] = []
+    for p in out_paths:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        dpi = 450 if p.suffix == ".pdf" else 300
+        fig.savefig(p, bbox_inches="tight", pad_inches=0.02, dpi=dpi)
+        written.append(p)
+    plt.close(fig)
+    return written
+
+
 def main() -> None:
-    """CLI entry point for rendering single-policy or split-screen rollout videos."""
+    """CLI entry point for rendering single-policy, split-screen, or paper filmstrip visuals."""
     parser = argparse.ArgumentParser(description="Render 1080p 60 FPS ballistic rollout MP4s.")
     parser.add_argument("--checkpoint-dir", type=str, required=True)
     parser.add_argument("--ppo-checkpoint-dir", type=str, default=None)
+    parser.add_argument("--filmstrip-ckpts", type=str, nargs="*", default=None)
+    parser.add_argument("--filmstrip-out", type=str, nargs="*", default=None)
     parser.add_argument("--out-dir", type=str, default="media")
-    parser.add_argument("--episodes", type=int, default=5)
+    parser.add_argument("--episodes", type=int, default=6)
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
     args = parser.parse_args()
@@ -299,6 +572,11 @@ def main() -> None:
             episodes=args.episodes,
             width=args.width,
             height=args.height,
+        )
+    if args.filmstrip_ckpts and args.filmstrip_out:
+        render_multitask_filmstrip_figure(
+            ckpt_dirs=[Path(p) for p in args.filmstrip_ckpts],
+            out_paths=[Path(p) for p in args.filmstrip_out],
         )
 
 

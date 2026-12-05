@@ -25,7 +25,9 @@ METHOD_LABELS: dict[str, str] = {
 
 
 def _load_parquets(raw_dir: Path, prefix: str) -> pd.DataFrame:
-    files = sorted(raw_dir.rglob(f"{prefix}*.parquet"))
+    files = sorted(f for f in raw_dir.rglob(f"{prefix}*.parquet") if "backup" not in str(f))
+    non_mvp = [f for f in files if "mvp" not in f.parts]
+    files = non_mvp or files
     if not files:
         return pd.DataFrame()
     return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
@@ -38,14 +40,22 @@ def _format_ranked_cells(
     decimals: int = 1,
 ) -> list[str]:
     """Format `mean \\pm std` cells, bolding best and underlining second-best."""
-    finite_indices = [i for i, m in enumerate(means) if np.isfinite(m)]
+    r_means = [round(float(m), decimals) if np.isfinite(m) else float("nan") for m in means]
+    finite_indices = [i for i, m in enumerate(r_means) if np.isfinite(m)]
     ordered = sorted(
         finite_indices,
-        key=lambda i: means[i],
+        key=lambda i: r_means[i],
         reverse=higher_is_better,
     )
-    best_idx = ordered[0] if len(ordered) >= 1 else -1
-    second_idx = ordered[1] if len(ordered) >= 2 else -1
+    best_val = r_means[ordered[0]] if len(ordered) >= 1 else float("nan")
+    worst_val = r_means[ordered[-1]] if len(ordered) >= 1 else float("nan")
+    second_val = r_means[ordered[1]] if len(ordered) >= 2 else float("nan")
+    distinct_best = len(ordered) >= 1 and (len(ordered) == 1 or abs(best_val - worst_val) > 1e-6)
+    distinct_second = (
+        len(ordered) >= 3
+        and abs(second_val - worst_val) > 1e-6
+        and abs(second_val - best_val) > 1e-6
+    )
 
     formatted: list[str] = []
     for i, (m, s) in enumerate(zip(means, stds, strict=True)):
@@ -53,9 +63,9 @@ def _format_ranked_cells(
             formatted.append("--")
             continue
         core = f"{m:.{decimals}f} \\pm {s:.{decimals}f}"
-        if i == best_idx:
+        if distinct_best and abs(r_means[i] - best_val) <= 1e-9:
             formatted.append(f"$\\mathbf{{{core}}}$")
-        elif i == second_idx:
+        elif distinct_second and abs(r_means[i] - second_val) <= 1e-9:
             formatted.append(f"$\\underline{{{core}}}$")
         else:
             formatted.append(f"${core}$")
@@ -155,6 +165,8 @@ def _write_tab1_main_benchmark(
         "\\midrule",
     ]
     for row_idx, algo in enumerate(algos):
+        if algo == "dao_wm" and row_idx > 0:
+            lines.append("\\midrule")
         cells = [METHOD_LABELS.get(algo, algo)]
         for task in tasks:
             cells.append(col_data[(task, "sr")][row_idx])
@@ -172,18 +184,14 @@ def _write_tab2_ood_perturbation(eval_df: pd.DataFrame, out_dir: Path) -> Path:
     """Write zero-shot +/-30% mass and aerodynamic drag generalization LaTeX table."""
     conditions = ("nominal", "mass_plus_30", "mass_minus_30", "drag_plus_30", "ood_combined")
     work_df = eval_df.copy()
-    if not work_df.empty and "task" in work_df.columns:
-        ablation_tags = set(work_df["algo"]) - {"dao_wm", "ppo", "dynamic_vla"}
-        if ablation_tags:
-            shared_tasks = set(work_df[work_df["algo"].isin(ablation_tags)]["task"])
-            if shared_tasks:
-                work_df = work_df[work_df["task"].isin(shared_tasks)]
+    if not work_df.empty and "task" in work_df.columns and "sphere_hoop" in set(work_df["task"]):
+        work_df = work_df[work_df["task"] == "sphere_hoop"]
     preferred_order = ("ppo", "dynamic_vla", "no_context", "no_heft", "dao_wm")
     if not work_df.empty:
         present = set(work_df["algo"])
-        algos = [a for a in preferred_order if a in present] + sorted(
-            present - set(preferred_order)
-        )
+        algos = [a for a in preferred_order if a in present]
+        if not algos:
+            algos = sorted(present)
     else:
         algos = ["ppo", "dao_wm"]
 
@@ -215,6 +223,8 @@ def _write_tab2_ood_perturbation(eval_df: pd.DataFrame, out_dir: Path) -> Path:
         "\\midrule",
     ]
     for r_idx, algo in enumerate(algos):
+        if algo == "dao_wm" and r_idx > 0:
+            lines.append("\\midrule")
         row = [METHOD_LABELS.get(str(algo), str(algo))] + [col_cells[c][r_idx] for c in conditions]
         lines.append(" & ".join(row) + " \\\\")
 
@@ -233,13 +243,28 @@ def _write_tab3_ablations_and_timing(
         if not eval_df.empty and "condition" in eval_df.columns
         else eval_df.copy()
     )
-    if not nom_df.empty and "task" in nom_df.columns:
-        ablation_tags = set(nom_df["algo"]) - {"dao_wm", "ppo", "dynamic_vla"}
-        if ablation_tags:
-            shared_tasks = set(nom_df[nom_df["algo"].isin(ablation_tags)]["task"])
-            if shared_tasks:
-                nom_df = nom_df[nom_df["task"].isin(shared_tasks)]
-    algos = list(dict.fromkeys(nom_df["algo"].tolist())) if not nom_df.empty else ["dao_wm"]
+    if not nom_df.empty and "task" in nom_df.columns and "sphere_hoop" in set(nom_df["task"]):
+        nom_df = nom_df[nom_df["task"] == "sphere_hoop"]
+    ablation_order = (
+        "ppo",
+        "dynamic_vla",
+        "no_semi_implicit",
+        "no_clip",
+        "no_context",
+        "no_heft",
+        "no_muon",
+        "horizon_8",
+        "horizon_16",
+        "horizon_64",
+        "dao_wm",
+    )
+    if not nom_df.empty:
+        present_a = set(nom_df["algo"])
+        algos = [a for a in ablation_order if a in present_a] + sorted(
+            present_a - set(ablation_order) - {"horizon_32"}
+        )
+    else:
+        algos = ["dao_wm"]
 
     sr_m, sr_s, err_m, err_s, ms_m, ms_s = [], [], [], [], [], []
     for algo in algos:
@@ -274,6 +299,8 @@ def _write_tab3_ablations_and_timing(
         "\\midrule",
     ]
     for i, algo in enumerate(algos):
+        if algo in ("no_semi_implicit", "dao_wm") and i > 0:
+            lines.append("\\midrule")
         label = METHOD_LABELS.get(str(algo), str(algo))
         lines.append(f"{label} & {sr_fmt[i]} & {err_fmt[i]} & {ms_fmt[i]} \\\\")
 
@@ -283,8 +310,112 @@ def _write_tab3_ablations_and_timing(
     return path
 
 
+def _write_tab4_comprehensive_eval(
+    eval_df: pd.DataFrame, train_df: pd.DataFrame, out_dir: Path
+) -> Path:
+    """Write detailed evaluation & kinodynamic safety benchmark table (bolding winners)."""
+    algos = [
+        a
+        for a in ("ppo", "dynamic_vla", "dao_wm")
+        if not eval_df.empty and a in set(eval_df["algo"])
+    ]
+    if not algos:
+        algos = ["ppo", "dynamic_vla", "dao_wm"]
+
+    nom_df = (
+        eval_df[eval_df["condition"] == "nominal"].copy()
+        if not eval_df.empty and "condition" in eval_df.columns
+        else eval_df.copy()
+    )
+    ood_df = (
+        eval_df[eval_df["condition"] != "nominal"].copy()
+        if not eval_df.empty and "condition" in eval_df.columns
+        else pd.DataFrame()
+    )
+
+    sr_m, sr_s = [], []
+    ood_m, ood_s = [], []
+    err_m, err_s = [], []
+    spd_m, spd_s = [], []
+    tau_m, tau_s = [], []
+    lat_m, lat_s = [], []
+
+    for algo in algos:
+        sub = nom_df[nom_df["algo"] == algo] if not nom_df.empty else pd.DataFrame()
+        osub = ood_df[ood_df["algo"] == algo] if not ood_df.empty else sub
+
+        m1, s1 = _seed_stats(sub, "success", scale=100.0)
+        m2, s2 = _seed_stats(osub, "success", scale=100.0)
+        m3, s3 = _seed_stats(sub, "landing_error_cm", scale=1.0)
+        m4, s4 = _seed_stats(sub, "release_speed_ms", scale=1.0)
+        m5, s5 = _seed_stats(sub, "peak_torque_ratio", scale=1.0)
+        m6, s6 = _seed_stats(sub, "inference_latency_ms", scale=1.0)
+
+        sr_m.append(m1)
+        sr_s.append(s1)
+        ood_m.append(m2)
+        ood_s.append(s2)
+        err_m.append(m3)
+        err_s.append(s3)
+        spd_m.append(m4)
+        spd_s.append(s4)
+        tau_m.append(m5)
+        tau_s.append(s5)
+        lat_m.append(m6)
+        lat_s.append(s6)
+
+    c_sr = _format_ranked_cells(sr_m, sr_s, higher_is_better=True, decimals=1)
+    c_ood = _format_ranked_cells(ood_m, ood_s, higher_is_better=True, decimals=1)
+    c_err = _format_ranked_cells(err_m, err_s, higher_is_better=False, decimals=2)
+    c_spd = [
+        f"${m:.2f} \\pm {s:.2f}$" if np.isfinite(m) else "--"
+        for m, s in zip(spd_m, spd_s, strict=True)
+    ]
+    c_tau = [
+        f"${m:.2f} \\pm {s:.2f}$" if np.isfinite(m) else "--"
+        for m, s in zip(tau_m, tau_s, strict=True)
+    ]
+    c_lat = _format_ranked_cells(lat_m, lat_s, higher_is_better=False, decimals=2)
+
+    lines = [
+        "\\begin{table*}[t]",
+        "\\centering",
+        (
+            "\\caption{Comprehensive Multi-Task Accuracy, OOD Robustness, Kinodynamic Safety, "
+            "and Control Latency Comparison (Mean $\\pm$ SD Across Seeds; Best in \\textbf{Bold}).}"
+        ),
+        "\\label{tab:comprehensive_eval}",
+        "\\begin{tabular}{lcccccc}",
+        "\\toprule",
+        (
+            "Method & Nominal SR (\\%)$\\uparrow$ & OOD SR (\\%)$\\uparrow$"
+            " & Landing Err (cm)$\\downarrow$ & Release Speed (m/s)"
+            " & Peak $|\\tau|/\\tau_{\\max}$ & Step Latency (ms)$\\downarrow$ \\\\"
+        ),
+        "\\midrule",
+    ]
+    for i, algo in enumerate(algos):
+        if algo == "dao_wm" and i > 0:
+            lines.append("\\midrule")
+        row = [
+            METHOD_LABELS.get(algo, algo),
+            c_sr[i],
+            c_ood[i],
+            c_err[i],
+            c_spd[i],
+            c_tau[i],
+            c_lat[i],
+        ]
+        lines.append(" & ".join(row) + " \\\\")
+
+    lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""])
+    path = out_dir / "tab4_comprehensive_eval.tex"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
 def generate_all_tables(raw_dir: Path, out_dir: Path) -> list[Path]:
-    """Generate all three IEEE booktabs LaTeX tables into `out_dir`."""
+    """Generate all IEEE booktabs LaTeX tables into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
     eval_df = _load_parquets(raw_dir, "eval_")
     train_df = _load_parquets(raw_dir, "train_")
@@ -293,6 +424,7 @@ def generate_all_tables(raw_dir: Path, out_dir: Path) -> list[Path]:
         _write_tab1_main_benchmark(eval_df, train_df, out_dir),
         _write_tab2_ood_perturbation(eval_df, out_dir),
         _write_tab3_ablations_and_timing(eval_df, train_df, out_dir),
+        _write_tab4_comprehensive_eval(eval_df, train_df, out_dir),
     ]
 
 
