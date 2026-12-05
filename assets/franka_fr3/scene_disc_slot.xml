@@ -1,6 +1,6 @@
 <mujoco model="fr3_disc_slot">
   <compiler angle="radian" autolimits="true"/>
-  <option timestep="0.005" integrator="implicitfast" gravity="0 0 -9.81" density="1.225" viscosity="1.8e-5" cone="pyramidal"/>
+  <option timestep="0.005" integrator="Euler" gravity="0 0 -9.81" density="1.225" viscosity="1.8e-5" cone="pyramidal"/>
 
   <visual>
     <global offwidth="1920" offheight="1080"/>
@@ -30,10 +30,10 @@
 
     <body name="projectile" pos="0.52 0.0 0.48">
       <freejoint name="projectile_joint"/>
-      <geom name="projectile_grip_hub" type="cylinder" size="0.033 0.016" pos="0 0 0" mass="0.03"
-            material="disc_mat" condim="4" friction="1.8 0.03 0.003" solref="0.004 1.0"/>
-      <geom name="projectile_geom" type="cylinder" size="0.11 0.010" pos="0 0 -0.026" mass="0.14"
-            fluidshape="ellipsoid" fluidcoef="0.5 0.25 1.5 1.0 1.0"
+      <geom name="projectile_grip_hub" type="cylinder" size="0.032 0.020" pos="0 0 -0.010" mass="0.03"
+            material="disc_mat" condim="4" friction="2.0 0.03 0.003" solref="0.012 1.0"/>
+      <geom name="projectile_geom" type="cylinder" size="0.11 0.010" pos="0 0 -0.044" mass="0.14"
+            fluidshape="ellipsoid" fluidcoef="0.08 0.15 0.6 0.4 0.4"
             material="disc_mat" condim="3" friction="0.7 0.01 0.001"/>
     </body>
 

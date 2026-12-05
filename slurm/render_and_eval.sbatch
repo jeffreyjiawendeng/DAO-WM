@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=daowm_render_eval
-#SBATCH --partition=gpu-preempt-highvram
-#SBATCH --constraint="[l40s|a100]"
+#SBATCH --partition=gpu-preempt-highvram,gpu-preempt
+#SBATCH --constraint="[l40s|a100|l4]"
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -40,8 +40,13 @@ python scripts/generate_tables.py \
     --raw-dir "${WORK_ROOT}/raw_data" \
     --out-dir "${WORK_ROOT}/tables"
 
-DAO_CKPT="${WORK_ROOT}/checkpoints/mvp/dao_wm_seed42"
-PPO_CKPT="${WORK_ROOT}/checkpoints/mvp/ppo_seed42"
+DAO_CKPT="${WORK_ROOT}/checkpoints/full_suite/dao_wm_sphere_hoop_seed42"
+PPO_CKPT="${WORK_ROOT}/checkpoints/full_suite/ppo_sphere_hoop_seed42"
+if [[ ! -d "${DAO_CKPT}" ]]; then
+    DAO_CKPT="${WORK_ROOT}/checkpoints/mvp/dao_wm_seed42"
+    PPO_CKPT="${WORK_ROOT}/checkpoints/mvp/ppo_seed42"
+fi
+
 if [[ -d "${DAO_CKPT}" ]]; then
     if [[ -d "${PPO_CKPT}" ]]; then
         python scripts/render_videos.py \
@@ -54,3 +59,12 @@ if [[ -d "${DAO_CKPT}" ]]; then
             --out-dir "${WORK_ROOT}/media"
     fi
 fi
+
+for EXTRA_TASK in "disc_slot" "box_bin"; do
+    EXTRA_CKPT="${WORK_ROOT}/checkpoints/full_suite/dao_wm_${EXTRA_TASK}_seed42"
+    if [[ -d "${EXTRA_CKPT}" ]]; then
+        python scripts/render_videos.py \
+            --checkpoint-dir "${EXTRA_CKPT}" \
+            --out-dir "${WORK_ROOT}/media"
+    fi
+done

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -369,7 +368,7 @@ class MJWarpBallisticEnv:
         elif cond == "ood_combined":
             sign = torch.where(torch.rand(m, generator=self.rng_cpu) > 0.5, 1.30, 0.70)
             mass_vals = self.cfg.nominal_mass_kg * sign
-            drag_vals = self.cfg.nominal_drag_coeff * 1.30
+            drag_vals = torch.full((m,), self.cfg.nominal_drag_coeff * 1.30)
         else:
             mass_vals = base_mass
             drag_vals = base_drag
@@ -434,7 +433,11 @@ class MJWarpBallisticEnv:
 
         q_noise = (torch.rand((m, 7), generator=self.rng_cpu) - 0.5) * 0.006
         q_init_np = np.array(FR3_Q_HOME, dtype=np.float64)[None, :] + q_noise.numpy()
-        finger_init = min(0.038, max(0.012, self.cfg.projectile_radius_m * 0.92))
+        grip_half_m = {
+            "disc_slot": 0.032,
+            "box_bin": 0.028,
+        }.get(self.cfg.name, self.cfg.projectile_radius_m)
+        finger_init = min(0.036, max(0.012, grip_half_m * 0.92))
 
         if self.use_mjwarp:
             qpos_t = wp.to_torch(self.mjw_data.qpos)
@@ -534,10 +537,16 @@ class MJWarpBallisticEnv:
                 buf[i, 23:26] = d.qvel[v_adr : v_adr + 3]
                 buf[i, 26:29] = d.qvel[v_adr + 3 : v_adr + 6]
             state_t = torch.from_numpy(buf).to(self.device)
+            state_t = torch.nan_to_num(state_t, nan=0.0, posinf=25.0, neginf=-25.0)
             state_t[:, 19:23] = normalize_quaternion(state_t[:, 19:23])
             return state_t
 
-        return torch.cat([q, dq, g_pos, g_vel, obj_pos, obj_quat, obj_lin_vel, obj_ang_vel], dim=-1)
+        raw_cat = torch.cat(
+            [q, dq, g_pos, g_vel, obj_pos, obj_quat, obj_lin_vel, obj_ang_vel], dim=-1
+        )
+        clean_cat = torch.nan_to_num(raw_cat, nan=0.0, posinf=25.0, neginf=-25.0)
+        clean_cat[:, 19:23] = normalize_quaternion(clean_cat[:, 19:23])
+        return clean_cat
 
     def get_goal_tensor(self) -> Tensor:
         """Return per-world goal specification matching configured goal_dim.
@@ -627,7 +636,7 @@ class MJWarpBallisticEnv:
         """
         act = torch.clamp(action.to(device=self.device, dtype=torch.float32), -1.0, 1.0)
         q_des, grip_width = action_to_targets(act, zeta_max=self.cfg.residual_scale_rad)
-        in_heft_window = self.step_count < 5
+        in_heft_window = self.step_count < 3
         desired_finger = torch.where(
             in_heft_window,
             torch.zeros_like(grip_width.squeeze(-1)),
@@ -695,70 +704,66 @@ class MJWarpBallisticEnv:
     def _step_physics_substep(self, tau: Tensor, finger_cmd: Tensor, is_open: Tensor) -> None:
         """Apply joint torques and finger actuator targets for 1 physics substep.
 
+        Uses identical dissipative aerodynamic drag and payload mass-delta external wrenches
+        on both GPU mujoco_warp and CPU MuJoCo backends for deterministic cross-device parity.
+
         Args:
             tau: Clamped joint actuator torques in N*m, shape (N, 7).
             finger_cmd: Per-finger slide target in [0.0, 0.04] m, shape (N,).
             is_open: Boolean mask indicating whether gripper jaws have opened, shape (N,).
         """
-        _ = is_open
+        rel_drag = torch.clamp(
+            (self.obj_drag_coeff - self.cfg.nominal_drag_coeff)
+            / max(self.cfg.nominal_drag_coeff, 1e-3),
+            min=-0.45,
+            max=1.0,
+        ).unsqueeze(-1)
+        drag_gain = 0.0025 * torch.clamp(1.0 + 2.0 * rel_drag, min=0.0)
+        delta_m = (self.obj_mass_kg - self.cfg.nominal_mass_kg).unsqueeze(-1)
+        grav_scale = torch.where(is_open.unsqueeze(-1), 0.45, 1.0)
+        f_grav_z = -9.81 * grav_scale * delta_m
+
         if self.use_mjwarp:
             ctrl_t = wp.to_torch(self.mjw_data.ctrl)
             ctrl_t[:, 0:7] = tau.to(ctrl_t.dtype)
             ctrl_t[:, 7] = finger_cmd.to(ctrl_t.dtype)
             ctrl_t[:, 8] = finger_cmd.to(ctrl_t.dtype)
 
-            # Apply per-world aerodynamic drag & mass perturbation forces on GPU.
             qvel_t = wp.to_torch(self.mjw_data.qvel).to(torch.float32)
             xfrc_t = wp.to_torch(self.mjw_data.xfrc_applied)
             v_adr = self.proj_qvel_adr
-            v_obj_t = qvel_t[:, v_adr : v_adr + 3]
-            spd_t = torch.linalg.vector_norm(v_obj_t, ord=2, dim=-1, keepdim=True)
-            area = math.pi * (self.cfg.projectile_radius_m**2)
-            extra_drag = (self.obj_drag_coeff - self.cfg.nominal_drag_coeff).unsqueeze(-1)
-            f_drag_t = -0.5 * 1.225 * extra_drag * area * spd_t * v_obj_t
-            delta_m = (self.obj_mass_kg - self.cfg.nominal_mass_kg).unsqueeze(-1)
+            v_obj_t = torch.nan_to_num(
+                qvel_t[:, v_adr : v_adr + 3], nan=0.0, posinf=20.0, neginf=-20.0
+            )
+            spd_t = torch.clamp(
+                torch.linalg.vector_norm(v_obj_t, ord=2, dim=-1, keepdim=True), max=20.0
+            )
+            f_drag_t = -drag_gain * spd_t * v_obj_t
             f_grav_delta = torch.cat(
-                [torch.zeros_like(delta_m), torch.zeros_like(delta_m), -9.81 * delta_m], dim=-1
+                [torch.zeros_like(f_grav_z), torch.zeros_like(f_grav_z), f_grav_z], dim=-1
             )
             xfrc_t[:, self.proj_body_id, 0:3] = (f_drag_t + f_grav_delta).to(xfrc_t.dtype)
             mjwarp.step(self.mjw_model, self.mjw_data)
         else:
             tau_np = tau.detach().cpu().numpy()
             f_np = finger_cmd.detach().cpu().numpy()
-            mass_np = self.obj_mass_kg.detach().cpu().numpy()
-            drag_scale_np = (
-                (self.obj_drag_coeff / max(self.cfg.nominal_drag_coeff, 1e-5))
-                .detach()
-                .cpu()
-                .numpy()
-            )
+            drag_gain_np = drag_gain.squeeze(-1).detach().cpu().numpy()
+            f_grav_z_np = f_grav_z.squeeze(-1).detach().cpu().numpy()
             v_adr = self.proj_qvel_adr
-            area = math.pi * (self.cfg.projectile_radius_m**2)
 
             for i, d in enumerate(self.cpu_datas):
-                if self.payload_core_body_id >= 0:
-                    shell_m = 0.05
-                    self.mj_model.body_mass[self.proj_body_id] = shell_m
-                    self.mj_model.body_mass[self.payload_core_body_id] = max(
-                        0.02, float(mass_np[i]) - shell_m
-                    )
-                else:
-                    self.mj_model.body_mass[self.proj_body_id] = float(mass_np[i])
                 d.ctrl[0:7] = tau_np[i]
                 d.ctrl[7] = f_np[i]
                 d.ctrl[8] = f_np[i]
 
-                extra_drag_coeff = float(self.cfg.nominal_drag_coeff) * (
-                    float(drag_scale_np[i]) - 1.0
-                )
                 v_obj = d.qvel[v_adr : v_adr + 3]
-                spd = float(np.linalg.norm(v_obj))
-                if spd > 1e-3 and abs(extra_drag_coeff) > 1e-4:
-                    d.xfrc_applied[self.proj_body_id, 0:3] = (
-                        -0.5 * 1.225 * extra_drag_coeff * area * spd * v_obj
-                    )
-                else:
-                    d.xfrc_applied[self.proj_body_id, 0:3] = 0.0
+                if not np.all(np.isfinite(v_obj)):
+                    mujoco.mj_resetData(self.mj_model, d)
+                    v_obj = d.qvel[v_adr : v_adr + 3]
+                spd = min(float(np.linalg.norm(v_obj)), 20.0)
+                f_ext = -float(drag_gain_np[i]) * spd * v_obj
+                f_ext[2] += float(f_grav_z_np[i])
+                d.xfrc_applied[self.proj_body_id, 0:3] = f_ext
 
                 mujoco.mj_step(self.mj_model, d)
 

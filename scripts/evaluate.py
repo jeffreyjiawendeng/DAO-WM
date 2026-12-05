@@ -92,6 +92,7 @@ def _load_models(
         wm_cfg = algo_cfg["world_model"]
         ctx_cfg = algo_cfg.get("context", {})
         use_ctx = bool(ctx_cfg.get("use_context", True))
+        use_heft = bool(ctx_cfg.get("use_heft_history", True))
 
         actor = ResidualBallisticActor(
             state_dim=29,
@@ -100,6 +101,7 @@ def _load_models(
             action_dim=8,
             hidden_dims=tuple(int(x) for x in pol_cfg["actor_dims"]),
             use_context=use_ctx,
+            use_heft_history=use_heft,
         ).to(device)
         actor.load_state_dict(
             load_file(str(ckpt_dir / "actor_ema.safetensors"), device=str(device))
@@ -114,6 +116,7 @@ def _load_models(
             num_blocks=int(wm_cfg["num_blocks"]),
             semi_implicit=bool(wm_cfg.get("semi_implicit", True)),
             use_context=use_ctx,
+            use_heft_history=use_heft,
         ).to(device)
         wm_path = ckpt_dir / "world_model.safetensors"
         if wm_path.exists():
@@ -192,24 +195,43 @@ def _record_dense_trajectories(
     obj_pos_true = np.stack(pos_true_list, axis=1)
 
     h_im = min(imagination_horizon, ep_steps)
+    h_arc = ep_steps
     act_seq = torch.stack(exec_actions[:h_im], dim=1)
 
     if wm is not None:
+        with torch.no_grad():
+            s_im = init_state.clone()
+            pa_im = torch.zeros((num_rep, 8), device=init_state.device, dtype=init_state.dtype)
+            pa_im[:, 7] = -1.0
+            im_pts: list[Tensor] = []
+            for _ in range(h_arc):
+                if algo_family == "dao_wm":
+                    a_im = policy(s_im, init_goal, init_ctx, pa_im)
+                elif algo_family == "ppo":
+                    a_im = policy.act_deterministic(s_im, init_goal, init_ctx, pa_im)
+                else:
+                    a_im = policy.act_step(s_im, init_goal, init_ctx, pa_im)
+                s_im = wm(s_im, a_im, init_ctx)
+                pa_im = a_im
+                im_pts.append(s_im[:, 16:19])
+            obj_pos_imagined = torch.stack(im_pts, dim=1).detach().cpu().numpy()
+
         act_var = act_seq.detach().clone().requires_grad_(True)
         ctx_seq = init_ctx.unsqueeze(1).expand(num_rep, h_im, init_ctx.shape[-1])
         pred_seq = wm.rollout_open_loop(init_state, act_var, ctx_seq)
-        obj_pos_imagined = pred_seq[:, :, 16:19].detach().cpu().numpy()
 
-        # Differentiate terminal / crossing position wrt arm joint actions a_{t, 0:7}.
+        # Differentiate downward crossing position wrt arm joint actions a_{t, 0:7}.
         plane_d = torch.abs(pred_seq[:, :, 18] - init_goal[:, 2:3])
-        attn = torch.softmax(-25.0 * plane_d, dim=1)
+        r_xy = torch.sqrt(pred_seq[:, :, 16] ** 2 + pred_seq[:, :, 17] ** 2 + 1e-6)
+        fg = torch.sigmoid(8.0 * (r_xy - 0.72))
+        attn = torch.softmax(-25.0 * plane_d + 5.0 * torch.log(fg + 1e-3), dim=1)
         p_land = torch.sum(attn.unsqueeze(-1) * pred_seq[:, :, 16:19], dim=1)
         scalar_obj = torch.linalg.vector_norm(p_land - init_goal[:, :3], dim=-1).sum()
         scalar_obj.backward()
         assert act_var.grad is not None
         grad_sens = torch.abs(act_var.grad[:, :, :7]).detach().cpu().numpy()
     else:
-        obj_pos_imagined = obj_pos_true[:, :h_im, :]
+        obj_pos_imagined = obj_pos_true[:, :h_arc, :]
         grad_sens = np.zeros((num_rep, h_im, 7), dtype=np.float32)
 
     if num_rep < 20:

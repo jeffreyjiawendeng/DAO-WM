@@ -85,6 +85,25 @@ class SequenceReplayBuffer:
         self.grasped_size: int = 0
         self.valid_grasped_tensor = torch.zeros(1, device=self.device, dtype=torch.int64)
 
+        # Dedicated ring storing t=0 episode reset states for full-throw imagination rollouts.
+        self.start_cap: int = min(32, self.capacity_steps)
+        shape_sn = (self.start_cap, self.num_envs)
+        self.start_states = torch.zeros(
+            (*shape_sn, self.state_dim), device=self.device, dtype=torch.float32
+        )
+        self.start_goals = torch.zeros(
+            (*shape_sn, self.goal_dim), device=self.device, dtype=torch.float32
+        )
+        self.start_contexts = torch.zeros(
+            (*shape_sn, self.context_dim), device=self.device, dtype=torch.float32
+        )
+        self.start_prev_actions = torch.zeros(
+            (*shape_sn, self.action_dim), device=self.device, dtype=torch.float32
+        )
+        self.start_ptr: int = 0
+        self.start_size: int = 0
+        self.valid_start_tensor = torch.zeros(1, device=self.device, dtype=torch.int64)
+
         self.write_ptr: int = 0
         self.size: int = 0
         self.write_ptr_tensor = torch.zeros(1, device=self.device, dtype=torch.int64)
@@ -133,7 +152,7 @@ class SequenceReplayBuffer:
         self.valid_steps_tensor.fill_(self.size)
 
         # Update pre-release ring buffer for worlds where projectile is still held by gripper.
-        is_grasped = (state[:, 14] < 0.071) & (state[:, 18] > 0.25)
+        is_grasped = (state[:, 14] < 0.073) & (state[:, 18] > 0.25)
         if self.grasped_size == 0 or bool(torch.any(is_grasped).item()):
             g_idx = self.grasped_ptr
             if self.grasped_size == 0:
@@ -163,6 +182,33 @@ class SequenceReplayBuffer:
             self.grasped_ptr = (self.grasped_ptr + 1) % self.grasped_cap
             self.grasped_size = min(self.grasped_size + 1, self.grasped_cap)
             self.valid_grasped_tensor.fill_(self.grasped_size)
+
+        # Capture rest-velocity t=0 episode start states for end-to-end throw optimization.
+        is_ep_start = is_grasped & (torch.sum(torch.abs(state[:, 7:14]), dim=-1) < 1e-4)
+        if self.start_size == 0 or bool(torch.any(is_ep_start).item()):
+            s_idx = self.start_ptr
+            pa_s = prev_action if prev_action is not None else torch.zeros_like(action)
+            if self.start_size == 0:
+                self.start_states[s_idx].copy_(state)
+                self.start_goals[s_idx].copy_(goal)
+                self.start_contexts[s_idx].copy_(context)
+                self.start_prev_actions[s_idx].copy_(pa_s)
+            else:
+                prev_s = (s_idx - 1) % self.start_cap
+                mask_st = is_ep_start.unsqueeze(-1)
+                self.start_states[s_idx].copy_(
+                    torch.where(mask_st, state, self.start_states[prev_s])
+                )
+                self.start_goals[s_idx].copy_(torch.where(mask_st, goal, self.start_goals[prev_s]))
+                self.start_contexts[s_idx].copy_(
+                    torch.where(mask_st, context, self.start_contexts[prev_s])
+                )
+                self.start_prev_actions[s_idx].copy_(
+                    torch.where(mask_st, pa_s, self.start_prev_actions[prev_s])
+                )
+            self.start_ptr = (self.start_ptr + 1) % self.start_cap
+            self.start_size = min(self.start_size + 1, self.start_cap)
+            self.valid_start_tensor.fill_(self.start_size)
 
     def sample_sequences(
         self,
@@ -232,15 +278,36 @@ class SequenceReplayBuffer:
             Dictionary with keys 'state' (B, D_state), 'goal' (B, D_goal),
             'context' (B, D_ctx), and 'prev_action' (B, D_act).
         """
-        valid_len = torch.clamp(self.valid_grasped_tensor, min=1)
-        rand_u = torch.rand((batch_size,), device=self.device)
-        t_idx = (rand_u * valid_len.to(torch.float32)).to(torch.int64) % self.grasped_cap
-        env_idx = torch.randint(
-            0, self.num_envs, (batch_size,), device=self.device, dtype=torch.int64
-        )
+        b_start = (7 * batch_size) // 8
+        b_grasp = batch_size - b_start
+
+        valid_s = torch.clamp(self.valid_start_tensor, min=1)
+        ts_idx = (torch.rand((b_start,), device=self.device) * valid_s.to(torch.float32)).to(
+            torch.int64
+        ) % self.start_cap
+        es_idx = torch.randint(0, self.num_envs, (b_start,), device=self.device, dtype=torch.int64)
+
+        valid_g = torch.clamp(self.valid_grasped_tensor, min=1)
+        tg_idx = (torch.rand((b_grasp,), device=self.device) * valid_g.to(torch.float32)).to(
+            torch.int64
+        ) % self.grasped_cap
+        eg_idx = torch.randint(0, self.num_envs, (b_grasp,), device=self.device, dtype=torch.int64)
+
         return {
-            "state": self.grasped_states[t_idx, env_idx],
-            "goal": self.grasped_goals[t_idx, env_idx],
-            "context": self.grasped_contexts[t_idx, env_idx],
-            "prev_action": self.grasped_prev_actions[t_idx, env_idx],
+            "state": torch.cat(
+                [self.start_states[ts_idx, es_idx], self.grasped_states[tg_idx, eg_idx]], dim=0
+            ),
+            "goal": torch.cat(
+                [self.start_goals[ts_idx, es_idx], self.grasped_goals[tg_idx, eg_idx]], dim=0
+            ),
+            "context": torch.cat(
+                [self.start_contexts[ts_idx, es_idx], self.grasped_contexts[tg_idx, eg_idx]], dim=0
+            ),
+            "prev_action": torch.cat(
+                [
+                    self.start_prev_actions[ts_idx, es_idx],
+                    self.grasped_prev_actions[tg_idx, eg_idx],
+                ],
+                dim=0,
+            ),
         }

@@ -171,15 +171,29 @@ def _write_tab1_main_benchmark(
 def _write_tab2_ood_perturbation(eval_df: pd.DataFrame, out_dir: Path) -> Path:
     """Write zero-shot +/-30% mass and aerodynamic drag generalization LaTeX table."""
     conditions = ("nominal", "mass_plus_30", "mass_minus_30", "drag_plus_30", "ood_combined")
-    algos = sorted(set(eval_df["algo"])) if not eval_df.empty else ["ppo", "dao_wm"]
+    work_df = eval_df.copy()
+    if not work_df.empty and "task" in work_df.columns:
+        ablation_tags = set(work_df["algo"]) - {"dao_wm", "ppo", "dynamic_vla"}
+        if ablation_tags:
+            shared_tasks = set(work_df[work_df["algo"].isin(ablation_tags)]["task"])
+            if shared_tasks:
+                work_df = work_df[work_df["task"].isin(shared_tasks)]
+    preferred_order = ("ppo", "dynamic_vla", "no_context", "no_heft", "dao_wm")
+    if not work_df.empty:
+        present = set(work_df["algo"])
+        algos = [a for a in preferred_order if a in present] + sorted(
+            present - set(preferred_order)
+        )
+    else:
+        algos = ["ppo", "dao_wm"]
 
     col_cells: dict[str, list[str]] = {}
     for cond in conditions:
         means, stds = [], []
         for algo in algos:
             sub = (
-                eval_df[(eval_df["algo"] == algo) & (eval_df["condition"] == cond)]
-                if not eval_df.empty and "condition" in eval_df.columns
+                work_df[(work_df["algo"] == algo) & (work_df["condition"] == cond)]
+                if not work_df.empty and "condition" in work_df.columns
                 else pd.DataFrame()
             )
             m, s = _seed_stats(sub, "success", scale=100.0)
@@ -215,10 +229,16 @@ def _write_tab3_ablations_and_timing(
 ) -> Path:
     """Write component ablation and iteration-throughput breakdown LaTeX table."""
     nom_df = (
-        eval_df[eval_df["condition"] == "nominal"]
+        eval_df[eval_df["condition"] == "nominal"].copy()
         if not eval_df.empty and "condition" in eval_df.columns
-        else eval_df
+        else eval_df.copy()
     )
+    if not nom_df.empty and "task" in nom_df.columns:
+        ablation_tags = set(nom_df["algo"]) - {"dao_wm", "ppo", "dynamic_vla"}
+        if ablation_tags:
+            shared_tasks = set(nom_df[nom_df["algo"].isin(ablation_tags)]["task"])
+            if shared_tasks:
+                nom_df = nom_df[nom_df["task"].isin(shared_tasks)]
     algos = list(dict.fromkeys(nom_df["algo"].tolist())) if not nom_df.empty else ["dao_wm"]
 
     sr_m, sr_s, err_m, err_s, ms_m, ms_s = [], [], [], [], [], []

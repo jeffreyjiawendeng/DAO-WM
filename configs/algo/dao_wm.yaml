@@ -5,36 +5,36 @@ world_model:
   hidden_dim: 1024
   num_blocks: 3
   semi_implicit: true
-  rollout_loss_steps: 8
+  rollout_loss_steps: 10
   decay_lambda: 0.95
   vel_loss_weight: 2.0
-  batches_per_iter: 5
+  batches_per_iter: 6
   batch_size: 512
 
 policy:
   actor_dims: [1024, 512, 256]
   critic_dims: [512, 256, 128]
-  ema_tau: 0.995
+  ema_tau: 0.975
   imagination_horizon: 32
   imagination_batch_size: 2048
-  crossing_softmax_beta: 25.0
+  crossing_softmax_beta: 45.0
   huber_delta: 0.05
-  vel_limit_margin: 0.95
-  vel_reg_weight: 0.02
+  vel_limit_margin: 0.92
+  vel_reg_weight: 0.15
   action_smooth_weight: 0.005
-  orientation_loss_weight: 0.25
+  orientation_loss_weight: 0.45
   discount_gamma: 0.99
   td_lambda: 0.95
 
 optim:
   use_muon: true
-  muon_lr: 4.0e-4
-  muon_momentum: 0.95
+  muon_lr: 3.0e-4
+  muon_momentum: 0.85
   newton_schulz_steps: 5
   adamw_lr: 3.0e-4
   weight_decay: 1.0e-4
   cotangent_clip_kappa: 3.0
-  high_lr_multiplier: 2.0
+  high_lr_multiplier: 1.25
   decay_trigger_sr: 0.75
   decay_trigger_iter: 1400
   decay_span_iters: 300

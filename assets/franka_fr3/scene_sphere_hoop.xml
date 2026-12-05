@@ -1,6 +1,6 @@
 <mujoco model="fr3_sphere_hoop">
   <compiler angle="radian" autolimits="true"/>
-  <option timestep="0.005" integrator="implicitfast" gravity="0 0 -9.81" density="1.225" viscosity="1.8e-5" cone="pyramidal"/>
+  <option timestep="0.005" integrator="Euler" gravity="0 0 -9.81" density="1.225" viscosity="1.8e-5" cone="pyramidal"/>
 
   <visual>
     <global offwidth="1920" offheight="1080"/>
@@ -31,7 +31,7 @@
     <body name="projectile" pos="0.52 0.0 0.48">
       <freejoint name="projectile_joint"/>
       <geom name="projectile_geom" type="sphere" size="0.035" mass="0.15" material="projectile_mat"
-            condim="4" friction="1.2 0.015 0.001" solref="0.008 1.0"/>
+            condim="4" friction="1.4 0.015 0.001" solref="0.012 1.0"/>
     </body>
 
     <body name="target_hoop" mocap="true" pos="1.65 0.0 0.55">

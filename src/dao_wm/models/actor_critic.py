@@ -10,6 +10,12 @@ import torch.nn as nn
 from torch import Tensor
 from torch.distributions import Normal
 
+from dao_wm.envs.fr3_kinodynamics import (
+    apply_context_ablation_mask,
+    normalize_goal_features,
+    normalize_state_features,
+)
+
 
 def _build_mlp(
     in_dim: int,
@@ -51,6 +57,7 @@ class ResidualBallisticActor(nn.Module):
         action_dim: int = 8,
         hidden_dims: Sequence[int] = (1024, 512, 256),
         use_context: bool = True,
+        use_heft_history: bool = True,
     ) -> None:
         """Initialize the residual ballistic actor MLP.
 
@@ -61,6 +68,7 @@ class ResidualBallisticActor(nn.Module):
             action_dim: Normalized action output dimension (default 8).
             hidden_dims: Hidden layer widths (default 1024-512-256).
             use_context: If False, zero out context input for context-blind ablations.
+            use_heft_history: If False, zero out mass channel for heft-blind ablations.
         """
         super().__init__()
         self.state_dim = int(state_dim)
@@ -68,6 +76,7 @@ class ResidualBallisticActor(nn.Module):
         self.context_dim = int(context_dim)
         self.action_dim = int(action_dim)
         self.use_context = bool(use_context)
+        self.use_heft_history = bool(use_heft_history)
 
         in_dim = self.state_dim + self.goal_dim + self.context_dim + self.action_dim
         self.net = _build_mlp(in_dim, hidden_dims, self.action_dim)
@@ -75,7 +84,7 @@ class ResidualBallisticActor(nn.Module):
             last_layer = self.net[-1]
             if isinstance(last_layer, nn.Linear) and last_layer.bias is not None:
                 with torch.no_grad():
-                    last_layer.bias[7] = 0.25
+                    last_layer.bias[7] = -0.85
 
     def forward_logits(
         self,
@@ -95,8 +104,12 @@ class ResidualBallisticActor(nn.Module):
         Returns:
             Unbounded pre-tanh logits u_t, shape (..., 8).
         """
-        ctx = context if self.use_context else torch.zeros_like(context)
-        inp = torch.cat([state, goal, ctx, prev_action], dim=-1)
+        ctx = apply_context_ablation_mask(
+            context, use_context=self.use_context, use_heft_history=self.use_heft_history
+        )
+        s_feat = normalize_state_features(state)
+        g_feat = normalize_goal_features(goal)
+        inp = torch.cat([s_feat, g_feat, ctx, prev_action], dim=-1)
         return self.net(inp)
 
     def forward(
@@ -136,13 +149,16 @@ class PolicyWithEMA(nn.Module):
         for param in self.ema.parameters():
             param.requires_grad_(False)
         self.tau_ema = float(tau_ema)
+        self.register_buffer("ema_step", torch.zeros((), dtype=torch.float32), persistent=False)
 
     @torch.no_grad()
     def update_ema(self) -> None:
-        """Update shadow EMA weights in-place: theta_ema <- tau * theta_ema + (1 - tau) * theta."""
-        alpha = 1.0 - self.tau_ema
+        """Update shadow EMA weights in-place with standard warmup decay."""
+        self.ema_step.add_(1.0)
+        eff_tau = torch.clamp((1.0 + self.ema_step) / (10.0 + self.ema_step), max=self.tau_ema)
+        alpha = 1.0 - eff_tau
         for p_ema, p_online in zip(self.ema.parameters(), self.online.parameters(), strict=True):
-            p_ema.lerp_(p_online, alpha)
+            p_ema.add_(alpha.to(p_ema.dtype) * (p_online - p_ema))
 
     def act_eval(
         self,
@@ -175,6 +191,7 @@ class ImaginedValueCritic(nn.Module):
         context_dim: int = 3,
         hidden_dims: Sequence[int] = (512, 256, 128),
         use_context: bool = True,
+        use_heft_history: bool = True,
     ) -> None:
         """Initialize the 3-layer LayerNorm-SiLU value network.
 
@@ -184,9 +201,11 @@ class ImaginedValueCritic(nn.Module):
             context_dim: Physical context vector dimension (3 or 8).
             hidden_dims: Hidden layer widths (default 512-256-128).
             use_context: If False, zero out context input.
+            use_heft_history: If False, zero out mass context channel.
         """
         super().__init__()
         self.use_context = bool(use_context)
+        self.use_heft_history = bool(use_heft_history)
         in_dim = int(state_dim) + int(goal_dim) + int(context_dim)
         self.net = _build_mlp(in_dim, hidden_dims, 1)
 
@@ -201,8 +220,12 @@ class ImaginedValueCritic(nn.Module):
         Returns:
             Predicted scalar state value, shape (...,).
         """
-        ctx = context if self.use_context else torch.zeros_like(context)
-        inp = torch.cat([state, goal, ctx], dim=-1)
+        ctx = apply_context_ablation_mask(
+            context, use_context=self.use_context, use_heft_history=self.use_heft_history
+        )
+        s_feat = normalize_state_features(state)
+        g_feat = normalize_goal_features(goal)
+        inp = torch.cat([s_feat, g_feat, ctx], dim=-1)
         return self.net(inp).squeeze(-1)
 
 

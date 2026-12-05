@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=daowm_p0_mvp
-#SBATCH --partition=gpu-preempt-highvram
-#SBATCH --constraint="[a100|h100|l40s]"
+#SBATCH --partition=gpu-preempt-highvram,gpu-preempt
+#SBATCH --constraint="[a100|h100|l40s|l4]"
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:1
-#SBATCH --mem=48G
-#SBATCH --time=02:00:00
+#SBATCH --mem=32G
+#SBATCH --time=01:30:00
 #SBATCH --array=0-5
 #SBATCH --output=logs/p0_mvp_%A_%a.out
 #SBATCH --error=logs/p0_mvp_%A_%a.err
@@ -47,5 +47,5 @@ srun python scripts/train.py \
 srun python scripts/evaluate.py \
     checkpoint_dir="${WORK_ROOT}/checkpoints/mvp/${ALGO}_seed${SEED}" \
     eval_episodes=500 \
-    perturbation_suite=false \
+    perturbation_suite=true \
     raw_out="${WORK_ROOT}/raw_data/mvp/eval_${ALGO}_sphere_hoop_seed${SEED}.parquet"

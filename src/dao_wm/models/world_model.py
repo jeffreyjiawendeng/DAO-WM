@@ -4,9 +4,47 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
-from dao_wm.envs.fr3_kinodynamics import CONTROL_DT_SEC
+from dao_wm.envs.fr3_kinodynamics import (
+    CONTROL_DT_SEC,
+    apply_context_ablation_mask,
+    normalize_state_features,
+)
+
+# Per-dimension squared-error weights balancing heterogeneous SI scales in world-model training.
+WM_STATE_LOSS_WEIGHTS: tuple[float, ...] = (
+    4.0,
+    4.0,
+    4.0,
+    4.0,
+    4.0,
+    4.0,
+    4.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    120.0,
+    1.0,
+    30.0,
+    30.0,
+    30.0,
+    6.0,
+    6.0,
+    6.0,
+    6.0,
+    4.0,
+    4.0,
+    4.0,
+    0.05,
+    0.05,
+    0.05,
+)
 
 
 def smooth_normalize_quaternion(quat: Tensor, eps: float = 1e-8) -> Tensor:
@@ -86,6 +124,7 @@ class DifferentiableWorldModel(nn.Module):
         control_dt: float = CONTROL_DT_SEC,
         semi_implicit: bool = True,
         use_context: bool = True,
+        use_heft_history: bool = True,
     ) -> None:
         """Construct the differentiable arm-object transition model.
 
@@ -99,6 +138,7 @@ class DifferentiableWorldModel(nn.Module):
             semi_implicit: If True, integrate predicted velocities into positions;
                 if False, predict next state directly without Euler integration.
             use_context: If False, mask context inputs to zero for context-ablation runs.
+            use_heft_history: If False, mask mass context channel to zero for heft-ablation runs.
         """
         super().__init__()
         self.state_dim = int(state_dim)
@@ -108,6 +148,7 @@ class DifferentiableWorldModel(nn.Module):
         self.control_dt = float(control_dt)
         self.semi_implicit = bool(semi_implicit)
         self.use_context = bool(use_context)
+        self.use_heft_history = bool(use_heft_history)
 
         in_dim = self.state_dim + self.action_dim + self.context_dim
         self.in_proj = nn.Sequential(
@@ -118,9 +159,28 @@ class DifferentiableWorldModel(nn.Module):
         self.blocks = nn.ModuleList([ResidualMLPBlock(self.hidden_dim) for _ in range(num_blocks)])
         self.out_proj = nn.Linear(self.hidden_dim, self.state_dim)
 
-        # Initialize output head with small weights so initial transitions stay near identity.
+        # Free-flight aerodynamic residual head conditioned strictly on object state & context
+        # so post-release arm motion cannot exert spurious forces on mid-air projectiles.
+        flight_in_dim = 10 + self.context_dim
+        self.flight_net = nn.Sequential(
+            nn.Linear(flight_in_dim, 256),
+            nn.LayerNorm(256),
+            nn.SiLU(),
+            nn.Linear(256, 256),
+            nn.LayerNorm(256),
+            nn.SiLU(),
+            nn.Linear(256, 6),
+        )
+
+        # Initialize output heads near physical identity / gravitational free-fall prior.
         nn.init.uniform_(self.out_proj.weight, -1e-3, 1e-3)
         nn.init.zeros_(self.out_proj.bias)
+        flight_head = self.flight_net[-1]
+        if isinstance(flight_head, nn.Linear):
+            nn.init.uniform_(flight_head.weight, -1e-3, 1e-3)
+            nn.init.zeros_(flight_head.bias)
+            with torch.no_grad():
+                flight_head.bias[2] = -9.81 * self.control_dt
 
     def forward(self, state: Tensor, action: Tensor, context: Tensor) -> Tensor:
         """Predict one-step physical state transition s_{t+1} from (s_t, a_t, xi).
@@ -140,8 +200,11 @@ class DifferentiableWorldModel(nn.Module):
         Returns:
             Predicted next physical state tensor s_hat_{t+1}, shape (..., 29).
         """
-        ctx = context if self.use_context else torch.zeros_like(context)
-        x = torch.cat([state, action, ctx], dim=-1)
+        ctx = apply_context_ablation_mask(
+            context, use_context=self.use_context, use_heft_history=self.use_heft_history
+        )
+        s_norm = normalize_state_features(state)
+        x = torch.cat([s_norm, action, ctx], dim=-1)
         h = self.in_proj(x)
         for block in self.blocks:
             h = block(h)
@@ -162,16 +225,40 @@ class DifferentiableWorldModel(nn.Module):
         ang_vel_obj = state[..., 26:29]
 
         next_dq = dq + delta[..., 7:14]
-        next_g_vel = g_vel + delta[..., 15:16]
-        next_v_obj = v_obj + delta[..., 23:26]
-        next_ang_vel_obj = ang_vel_obj + delta[..., 26:29]
-
         next_q = q + dt * next_dq + 0.1 * delta[..., 0:7]
-        next_g_pos = g_pos + dt * next_g_vel + 0.1 * delta[..., 14:15]
-        next_p_obj = p_obj + dt * next_v_obj + 0.1 * delta[..., 16:19]
+
+        # Smoothly bounded gripper aperture: resists crushing solid payload while opening cleanly.
+        g_target = 0.04 * (torch.clamp(action[..., 7:8], -1.0, 1.0) + 1.0)
+        g_open_step = 0.50 * F.softplus(g_target - g_pos, beta=40.0) - 0.15 * F.softplus(
+            g_pos - g_target - 0.055, beta=40.0
+        )
+        raw_next_g = g_pos + g_open_step + 0.02 * delta[..., 14:15]
+        next_g_pos = F.softplus(raw_next_g, beta=100.0) - F.softplus(raw_next_g - 0.082, beta=100.0)
+        next_g_vel = (next_g_pos - g_pos) / dt + 0.1 * g_vel + 0.1 * delta[..., 15:16]
+
+        # Smooth contact-coupling gate: ~1 while grasped inside arm reach, -> 0 in free flight.
+        shoulder_pos = torch.tensor([0.0, 0.0, 0.333], device=state.device, dtype=state.dtype)
+        d_shoulder = torch.sqrt(torch.sum((p_obj - shoulder_pos) ** 2, dim=-1, keepdim=True) + 1e-6)
+        grasp_gate = (
+            torch.sigmoid(280.0 * (0.0745 - g_pos))
+            * torch.sigmoid(3.5 * (0.25 - action[..., 7:8]))
+            * torch.sigmoid(15.0 * (0.94 - d_shoulder))
+        )
+
+        flight_inp = torch.cat([r_obj, v_obj * 0.20, ang_vel_obj * 0.05, ctx], dim=-1)
+        flight_delta = self.flight_net(flight_inp)
+
+        delta_v_obj = grasp_gate * delta[..., 23:26] + (1.0 - grasp_gate) * flight_delta[..., 0:3]
+        delta_w_obj = grasp_gate * delta[..., 26:29] + (1.0 - grasp_gate) * flight_delta[..., 3:6]
+
+        next_v_obj = v_obj + delta_v_obj
+        next_ang_vel_obj = ang_vel_obj + delta_w_obj
+        next_p_obj = p_obj + dt * next_v_obj + grasp_gate * (0.1 * delta[..., 16:19])
 
         quat_integrated = integrate_quaternion_rate(r_obj, next_ang_vel_obj, dt)
-        next_r_obj = smooth_normalize_quaternion(quat_integrated + 0.1 * delta[..., 19:23])
+        next_r_obj = smooth_normalize_quaternion(
+            quat_integrated + grasp_gate * (0.1 * delta[..., 19:23])
+        )
 
         return torch.cat(
             [
@@ -244,9 +331,19 @@ class DifferentiableWorldModel(nn.Module):
         else:
             mask = valid_mask.to(device=states.device, dtype=states.dtype)
 
-        state_sq_err = torch.sum((pred_seq - next_states) ** 2, dim=-1)
+        diff_sq = (pred_seq - next_states) ** 2
+        if diff_sq.shape[-1] == 29:
+            w_s = torch.as_tensor(WM_STATE_LOSS_WEIGHTS, device=states.device, dtype=states.dtype)
+            weighted_state_err = torch.sum(diff_sq * w_s, dim=-1)
+            # Downweight post-impact floor bounces so capacity focuses on swing & flight.
+            in_air_w = torch.where(next_states[..., 18] > 0.08, 1.0, 0.15)
+        else:
+            weighted_state_err = torch.sum(diff_sq, dim=-1)
+            in_air_w = torch.ones_like(weighted_state_err)
+
+        raw_state_sq_err = torch.sum(diff_sq, dim=-1)
         vel_sq_err = torch.sum((pred_seq[..., 23:26] - next_states[..., 23:26]) ** 2, dim=-1)
-        step_err = state_sq_err + vel_loss_weight * vel_sq_err
+        step_err = in_air_w * (weighted_state_err + vel_loss_weight * vel_sq_err)
 
         exponents = torch.arange(horizon, device=states.device, dtype=states.dtype)
         discounts = (decay_lambda**exponents).unsqueeze(0)
@@ -254,7 +351,11 @@ class DifferentiableWorldModel(nn.Module):
         denom_per_step = torch.clamp(torch.sum(mask, dim=0), min=1.0)
         mean_step_losses = torch.sum(step_err * mask, dim=0) / denom_per_step
 
+        # Report physically interpretable object+joint MSE in telemetry (excluding floor spin).
+        core_sq_err = (
+            torch.sum(diff_sq[..., :26], dim=-1) if diff_sq.shape[-1] >= 26 else raw_state_sq_err
+        )
         total_loss = torch.mean(discounts.squeeze(0) * mean_step_losses)
-        loss_1step = torch.sum(state_sq_err[:, 0] * mask[:, 0]) / denom_per_step[0]
-        loss_kstep = torch.mean(torch.sum(state_sq_err * mask, dim=0) / denom_per_step)
+        loss_1step = torch.sum(core_sq_err[:, 0] * mask[:, 0]) / denom_per_step[0]
+        loss_kstep = torch.mean(torch.sum(core_sq_err * mask, dim=0) / denom_per_step)
         return total_loss, loss_1step.detach(), loss_kstep.detach()

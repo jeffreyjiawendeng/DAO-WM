@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=daowm_full_suite
-#SBATCH --partition=gpu-preempt-highvram
-#SBATCH --constraint="[a100|h100|l40s]"
+#SBATCH --partition=gpu-preempt-highvram,gpu-preempt
+#SBATCH --constraint="[a100|h100|l40s|l4]"
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:1
-#SBATCH --mem=64G
-#SBATCH --time=02:00:00
-#SBATCH --array=0-26%9
+#SBATCH --mem=32G
+#SBATCH --time=01:30:00
+#SBATCH --array=0-26%12
 #SBATCH --output=logs/full_suite_%A_%a.out
 #SBATCH --error=logs/full_suite_%A_%a.err
 
@@ -43,10 +43,10 @@ ALGO="${ALGOS[$ALGO_IDX]}"
 TASK="${TASKS[$TASK_IDX]}"
 SEED="${SEEDS[$SEED_IDX]}"
 
-if [[ "${ALGO}" == "dao_wm" ]]; then
-    BUDGET_HOURS="0.50"
+if [[ "${ALGO}" == "ppo" ]]; then
+    BUDGET_HOURS="0.75"
 else
-    BUDGET_HOURS="1.50"
+    BUDGET_HOURS="0.50"
 fi
 
 srun python scripts/train.py \

@@ -88,12 +88,17 @@ def _load_checkpoint_bundle(
     if algo_family == "dao_wm":
         pol_cfg = algo_cfg["policy"]
         wm_cfg = algo_cfg["world_model"]
+        ctx_cfg = algo_cfg.get("context", {})
+        use_ctx = bool(ctx_cfg.get("use_context", True))
+        use_heft = bool(ctx_cfg.get("use_heft_history", True))
         actor = ResidualBallisticActor(
             state_dim=29,
             goal_dim=goal_dim,
             context_dim=ctx_dim,
             action_dim=8,
             hidden_dims=tuple(int(x) for x in pol_cfg["actor_dims"]),
+            use_context=use_ctx,
+            use_heft_history=use_heft,
         )
         actor.load_state_dict(load_file(str(ckpt_dir / "actor_ema.safetensors"), device="cpu"))
         actor.eval()
@@ -104,6 +109,9 @@ def _load_checkpoint_bundle(
             context_dim=ctx_dim,
             hidden_dim=int(wm_cfg["hidden_dim"]),
             num_blocks=int(wm_cfg["num_blocks"]),
+            semi_implicit=bool(wm_cfg.get("semi_implicit", True)),
+            use_context=use_ctx,
+            use_heft_history=use_heft,
         )
         wm_path = ckpt_dir / "world_model.safetensors"
         if wm_path.exists():
@@ -272,9 +280,12 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     ckpt = Path(args.checkpoint_dir)
+    with (ckpt / "run_metadata.yaml").open("r", encoding="utf-8") as fh:
+        meta = yaml.safe_load(fh)
+    task_name = str(meta.get("task", "sphere_hoop"))
     render_policy_rollout_mp4(
         ckpt_dir=ckpt,
-        out_mp4=out_dir / "fr3_sphere_hoop_dao_wm.mp4",
+        out_mp4=out_dir / f"fr3_{task_name}_dao_wm.mp4",
         episodes=args.episodes,
         width=args.width,
         height=args.height,

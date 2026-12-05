@@ -6,7 +6,7 @@
     </default>
     <default class="fr3_finger">
       <joint type="slide" damping="3.5" armature="0.01" range="0.0 0.04"/>
-      <geom condim="4" contype="1" conaffinity="1" friction="1.8 0.03 0.003" solref="0.004 1.0" solimp="0.97 0.995 0.001" rgba="0.18 0.20 0.23 1.0"/>
+      <geom condim="4" contype="1" conaffinity="1" friction="2.0 0.03 0.003" solref="0.012 1.0" solimp="0.95 0.99 0.001" rgba="0.18 0.20 0.23 1.0"/>
     </default>
   </default>
 
@@ -87,7 +87,7 @@
     <motor name="act_joint5" joint="fr3_joint5" ctrlrange="-12.0 12.0"/>
     <motor name="act_joint6" joint="fr3_joint6" ctrlrange="-12.0 12.0"/>
     <motor name="act_joint7" joint="fr3_joint7" ctrlrange="-12.0 12.0"/>
-    <position name="act_finger1" joint="fr3_finger_joint1" kp="450.0" dampratio="1.0" ctrlrange="0.0 0.04"/>
-    <position name="act_finger2" joint="fr3_finger_joint2" kp="450.0" dampratio="1.0" ctrlrange="0.0 0.04"/>
+    <position name="act_finger1" joint="fr3_finger_joint1" kp="650.0" dampratio="1.0" ctrlrange="0.0 0.04"/>
+    <position name="act_finger2" joint="fr3_finger_joint2" kp="650.0" dampratio="1.0" ctrlrange="0.0 0.04"/>
   </actuator>
 </mujocoinclude>

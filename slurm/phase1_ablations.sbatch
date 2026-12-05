@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=daowm_ablations
-#SBATCH --partition=gpu-preempt-highvram
-#SBATCH --constraint="[a100|h100|l40s]"
+#SBATCH --partition=gpu-preempt-highvram,gpu-preempt
+#SBATCH --constraint="[a100|h100|l40s|l4]"
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:1
-#SBATCH --mem=48G
-#SBATCH --time=01:00:00
-#SBATCH --array=0-47%8
+#SBATCH --mem=32G
+#SBATCH --time=00:45:00
+#SBATCH --array=0-47%12
 #SBATCH --output=logs/ablations_%A_%a.out
 #SBATCH --error=logs/ablations_%A_%a.err
 
@@ -70,6 +70,7 @@ srun python scripts/train.py \
     algo.tag="${TAG}" \
     "${EXTRA}" \
     seed="${SEED}" \
+    max_iterations=2000 \
     max_gpu_hours=0.25 \
     output_dir="${WORK_ROOT}/checkpoints/ablations/${TAG}_${TASK}_seed${SEED}" \
     raw_log_dir="${WORK_ROOT}/raw_data/ablations"

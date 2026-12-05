@@ -89,15 +89,15 @@ FR3_KP: tuple[float, ...] = (
     100.0,
 )
 
-# Joint derivative damping gains in N*m*s/rad, shape (7,).
+# Joint derivative damping gains in N*m*s/rad (~0.75 critical damping for FR3 link inertias).
 FR3_KD: tuple[float, ...] = (
-    42.0,
-    42.0,
-    40.0,
-    40.0,
-    16.0,
-    14.0,
-    10.0,
+    22.0,
+    22.0,
+    20.0,
+    20.0,
+    7.0,
+    5.5,
+    4.5,
 )
 
 
@@ -247,3 +247,128 @@ def normalize_quaternion(quat: Tensor, eps: float = 1e-8) -> Tensor:
     )
     sign = torch.where(safe_quat[..., :1] < 0.0, -1.0, 1.0)
     return safe_quat * sign
+
+
+# Canonical physical offset and inverse-scale constants normalizing 29-D state features to O(1).
+STATE_NORM_OFFSET: tuple[float, ...] = (
+    0.0,
+    -0.785,
+    0.0,
+    -2.356,
+    0.0,
+    1.571,
+    0.785,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.068,
+    0.0,
+    0.80,
+    0.0,
+    0.50,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+)
+
+STATE_NORM_SCALE: tuple[float, ...] = (
+    0.8,
+    0.8,
+    0.8,
+    0.8,
+    0.8,
+    0.8,
+    0.8,
+    0.4,
+    0.4,
+    0.4,
+    0.4,
+    0.4,
+    0.4,
+    0.4,
+    50.0,
+    2.5,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    0.20,
+    0.20,
+    0.20,
+    0.05,
+    0.05,
+    0.05,
+)
+
+
+def normalize_state_features(state: Tensor) -> Tensor:
+    """Affinely scale 29-D SI state vectors to O(1) network inputs without losing smoothness.
+
+    Args:
+        state: Physical state tensor in SI units, shape (..., 29).
+
+    Returns:
+        Scaled dimensionless feature tensor, shape (..., 29).
+    """
+    if state.shape[-1] != 29:
+        return state
+    offset = torch.as_tensor(STATE_NORM_OFFSET, device=state.device, dtype=state.dtype)
+    scale = torch.as_tensor(STATE_NORM_SCALE, device=state.device, dtype=state.dtype)
+    return (state - offset) * scale
+
+
+def normalize_goal_features(goal: Tensor) -> Tensor:
+    """Center spatial target coordinates around workspace midpoint while preserving normals.
+
+    Args:
+        goal: Target specification tensor in meters (and unit normal if 6D), shape (..., D_goal).
+
+    Returns:
+        Centered goal feature tensor, shape (..., D_goal).
+    """
+    if goal.shape[-1] < 3:
+        return goal
+    center = torch.tensor([1.65, 0.0, 0.55], device=goal.device, dtype=goal.dtype)
+    xyz_scaled = (goal[..., :3] - center) * 1.5
+    if goal.shape[-1] == 3:
+        return xyz_scaled
+    return torch.cat([xyz_scaled, goal[..., 3:]], dim=-1)
+
+
+def apply_context_ablation_mask(
+    context: Tensor,
+    use_context: bool = True,
+    use_heft_history: bool = True,
+) -> Tensor:
+    """Apply physical context or proprioceptive heft-history ablation masks.
+
+    When `use_context` is False, masks the entire context vector to zero. When `use_heft_history`
+    is False, masks channel 0 (normalized mass delta) to zero to model visual mass ambiguity.
+
+    Args:
+        context: Physical context tensor, shape (..., D_ctx).
+        use_context: Whether context conditioning is enabled.
+        use_heft_history: Whether proprioceptive lift mass disambiguation is enabled.
+
+    Returns:
+        Masked context tensor matching `context` shape and dtype.
+    """
+    if not use_context:
+        return torch.zeros_like(context)
+    if not use_heft_history and context.shape[-1] >= 1:
+        return torch.cat([torch.zeros_like(context[..., :1]), context[..., 1:]], dim=-1)
+    return context

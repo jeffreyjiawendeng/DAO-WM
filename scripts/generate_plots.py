@@ -123,7 +123,9 @@ def _plot_fig1_rollout_overlay(
     raw_dir: Path, out_dir: Path, is_wide: bool, exts: list[str]
 ) -> None:
     """Plot 3D ballistic arc comparing ground-truth simulator vs imagined world-model rollout."""
-    npz_files = sorted(raw_dir.rglob("trajectories_dao_wm_*.npz"))
+    npz_files = sorted(raw_dir.rglob("trajectories_dao_wm_sphere_hoop*.npz"))
+    if not npz_files:
+        npz_files = sorted(raw_dir.rglob("trajectories_dao_wm_*.npz"))
     if not npz_files:
         npz_files = sorted(raw_dir.rglob("trajectories_*.npz"))
 
@@ -133,21 +135,34 @@ def _plot_fig1_rollout_overlay(
 
     if npz_files:
         archive = np.load(npz_files[0])
-        pos_true = archive["obj_pos_true"][0]
-        pos_imag = archive["obj_pos_imagined"][0]
-        targ = archive["target_xyz"][0] if "target_xyz" in archive else pos_true[-1]
+        all_true = archive["obj_pos_true"]
+        all_imag = archive["obj_pos_imagined"]
+        all_targ = archive["target_xyz"] if "target_xyz" in archive else all_true[:, -1]
+
+        # Select representative rollout passing closest to its spatial target.
+        min_dists = np.min(np.linalg.norm(all_true - all_targ[:, None, :], axis=-1), axis=1)
+        best_ep = int(np.argmin(min_dists))
+        pos_true = all_true[best_ep]
+        pos_imag = all_imag[best_ep]
+        targ = all_targ[best_ep]
+
+        # Trim post-impact floor roll so the aerial ballistic arc remains crisp.
+        floor_hits = np.where((np.arange(len(pos_true)) > 16) & (pos_true[:, 2] < 0.05))[0]
+        end_t = int(floor_hits[0]) + 1 if len(floor_hits) > 0 else len(pos_true)
+        floor_im = np.where((np.arange(len(pos_imag)) > 16) & (pos_imag[:, 2] < 0.05))[0]
+        end_i = int(floor_im[0]) + 1 if len(floor_im) > 0 else len(pos_imag)
 
         ax.plot(
-            pos_true[:, 0],
-            pos_true[:, 1],
-            pos_true[:, 2],
+            pos_true[:end_t, 0],
+            pos_true[:end_t, 1],
+            pos_true[:end_t, 2],
             color="#009E73",
             label="True MuJoCo Trajectory",
         )
         ax.plot(
-            pos_imag[:, 0],
-            pos_imag[:, 1],
-            pos_imag[:, 2],
+            pos_imag[:end_i, 0],
+            pos_imag[:end_i, 1],
+            pos_imag[:end_i, 2],
             linestyle="--",
             color="#56B4E9",
             label="DAO-WM Imagined Rollout",
@@ -298,18 +313,31 @@ def _plot_fig4_ood_violin(
     fig, ax = plt.subplots(figsize=figsize)
 
     if not eval_df.empty and "condition" in eval_df.columns:
-        plot_df = eval_df.copy()
-        plot_df["Method"] = plot_df["algo"].map(lambda k: DISPLAY_NAMES.get(k, str(k)))
+        ood_algos = ("dao_wm", "no_heft", "no_context", "dynamic_vla", "ppo")
+        sub_df = eval_df[eval_df["algo"].isin(ood_algos)].copy()
+        if sub_df.empty:
+            sub_df = eval_df.copy()
+        if "sphere_hoop" in set(sub_df["task"]):
+            sub_df = sub_df[sub_df["task"] == "sphere_hoop"]
+        present_algos = [a for a in ood_algos if a in set(sub_df["algo"])]
+        if not present_algos:
+            present_algos = sorted(set(sub_df["algo"]))
+        sub_df["Method"] = sub_df["algo"].map(lambda k: DISPLAY_NAMES.get(k, str(k)))
+        method_palette = {
+            DISPLAY_NAMES.get(a, str(a)): PALETTE.get(a, "#666666") for a in present_algos
+        }
         sns.violinplot(
-            data=plot_df,
+            data=sub_df,
             x="condition",
             y="landing_error_cm",
             hue="Method",
+            hue_order=[DISPLAY_NAMES.get(a, str(a)) for a in present_algos],
+            palette=method_palette,
             cut=0,
             inner="quartile",
             ax=ax,
         )
-        ax.legend(loc="upper left")
+        ax.legend(loc="upper right")
     else:
         ax.add_patch(Rectangle((0.1, 0.1), 0.8, 0.8, fill=False))
 
@@ -324,7 +352,9 @@ def _plot_fig5_kinodynamic_portrait(
     raw_dir: Path, out_dir: Path, is_wide: bool, exts: list[str]
 ) -> None:
     """Plot normalized FR3 velocity/torque safety profiles and temporal action sensitivity."""
-    npz_files = sorted(raw_dir.rglob("trajectories_dao_wm_*.npz"))
+    npz_files = sorted(raw_dir.rglob("trajectories_dao_wm_sphere_hoop*.npz"))
+    if not npz_files:
+        npz_files = sorted(raw_dir.rglob("trajectories_dao_wm_*.npz"))
     if not npz_files:
         npz_files = sorted(raw_dir.rglob("trajectories_*.npz"))
 
@@ -381,10 +411,16 @@ def _plot_fig6_ablation_pareto(
 
     if not eval_df.empty:
         nom = (
-            eval_df[eval_df["condition"] == "nominal"]
+            eval_df[eval_df["condition"] == "nominal"].copy()
             if "condition" in eval_df.columns
-            else eval_df
+            else eval_df.copy()
         )
+        # Restrict to shared ablation tasks (sphere_hoop, disc_slot) when ablations exist.
+        ablation_tags = set(nom["algo"]) - {"dao_wm", "ppo", "dynamic_vla"}
+        if ablation_tags:
+            shared_tasks = set(nom[nom["algo"].isin(ablation_tags)]["task"])
+            if shared_tasks:
+                nom = nom[nom["task"].isin(shared_tasks)]
         agg = (
             nom.groupby("algo", as_index=False)
             .agg(

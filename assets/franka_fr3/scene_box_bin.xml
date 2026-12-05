@@ -1,6 +1,6 @@
 <mujoco model="fr3_box_bin">
   <compiler angle="radian" autolimits="true"/>
-  <option timestep="0.005" integrator="implicitfast" gravity="0 0 -9.81" density="1.225" viscosity="1.8e-5" cone="pyramidal"/>
+  <option timestep="0.005" integrator="Euler" gravity="0 0 -9.81" density="1.225" viscosity="1.8e-5" cone="pyramidal"/>
 
   <visual>
     <global offwidth="1920" offheight="1080"/>
@@ -30,14 +30,14 @@
 
     <body name="projectile" pos="0.52 0.0 0.48">
       <freejoint name="projectile_joint"/>
-      <geom name="projectile_geom" type="box" size="0.036 0.034 0.036" mass="0.05" material="parcel_mat"
-            condim="4" friction="1.6 0.03 0.003" solref="0.018 1.35" solimp="0.86 0.95 0.003"/>
+      <geom name="projectile_geom" type="box" size="0.030 0.028 0.030" mass="0.05" material="parcel_mat"
+            condim="4" friction="1.8 0.03 0.003" solref="0.016 1.35" solimp="0.88 0.96 0.002"/>
 
-      <body name="payload_core" pos="0.008 0.0 -0.006">
-        <joint name="core_slide_x" type="slide" axis="1 0 0" stiffness="120.0" damping="4.5" range="-0.022 0.022"/>
-        <joint name="core_slide_y" type="slide" axis="0 1 0" stiffness="120.0" damping="4.5" range="-0.022 0.022"/>
-        <joint name="core_slide_z" type="slide" axis="0 0 1" stiffness="120.0" damping="4.5" range="-0.022 0.022"/>
-        <geom name="payload_core_geom" type="sphere" size="0.020" mass="0.20" contype="0" conaffinity="0" rgba="0.9 0.2 0.2 0.5"/>
+      <body name="payload_core" pos="0.006 0.0 -0.005">
+        <joint name="core_slide_x" type="slide" axis="1 0 0" stiffness="120.0" damping="4.5" range="-0.018 0.018"/>
+        <joint name="core_slide_y" type="slide" axis="0 1 0" stiffness="120.0" damping="4.5" range="-0.018 0.018"/>
+        <joint name="core_slide_z" type="slide" axis="0 0 1" stiffness="120.0" damping="4.5" range="-0.018 0.018"/>
+        <geom name="payload_core_geom" type="sphere" size="0.016" mass="0.20" contype="0" conaffinity="0" rgba="0.9 0.2 0.2 0.5"/>
       </body>
     </body>
 
