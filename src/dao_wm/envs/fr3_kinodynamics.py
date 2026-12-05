@@ -315,6 +315,37 @@ STATE_NORM_SCALE: tuple[float, ...] = (
 )
 
 
+_DEVICE_CONST_CACHE: dict[tuple[str, torch.device, torch.dtype], Tensor] = {}
+
+
+def get_cached_constant(
+    key: str,
+    values: tuple[float, ...],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tensor:
+    """Return a cached device-resident constant tensor without host-to-device copies on replay.
+
+    Populates the `(key, device, dtype)` entry on first eager/warmup call so subsequent calls
+    inside `torch.cuda.CUDAGraph` capture perform zero CPU-to-CUDA memory transfers.
+
+    Args:
+        key: Unique constant identifier string.
+        values: Immutable tuple of float values.
+        device: Target PyTorch device.
+        dtype: Target floating-point dtype.
+
+    Returns:
+        Cached 1-D constant tensor on `(device, dtype)`.
+    """
+    cache_key = (key, device, dtype)
+    cached = _DEVICE_CONST_CACHE.get(cache_key)
+    if cached is None:
+        cached = torch.tensor(values, device=device, dtype=dtype)
+        _DEVICE_CONST_CACHE[cache_key] = cached
+    return cached
+
+
 def normalize_state_features(state: Tensor) -> Tensor:
     """Affinely scale 29-D SI state vectors to O(1) network inputs without losing smoothness.
 
@@ -326,8 +357,8 @@ def normalize_state_features(state: Tensor) -> Tensor:
     """
     if state.shape[-1] != 29:
         return state
-    offset = torch.as_tensor(STATE_NORM_OFFSET, device=state.device, dtype=state.dtype)
-    scale = torch.as_tensor(STATE_NORM_SCALE, device=state.device, dtype=state.dtype)
+    offset = get_cached_constant("state_norm_offset", STATE_NORM_OFFSET, state.device, state.dtype)
+    scale = get_cached_constant("state_norm_scale", STATE_NORM_SCALE, state.device, state.dtype)
     return (state - offset) * scale
 
 
@@ -342,7 +373,7 @@ def normalize_goal_features(goal: Tensor) -> Tensor:
     """
     if goal.shape[-1] < 3:
         return goal
-    center = torch.tensor([1.65, 0.0, 0.55], device=goal.device, dtype=goal.dtype)
+    center = get_cached_constant("goal_norm_center", (1.65, 0.0, 0.55), goal.device, goal.dtype)
     xyz_scaled = (goal[..., :3] - center) * 1.5
     if goal.shape[-1] == 3:
         return xyz_scaled

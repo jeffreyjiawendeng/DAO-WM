@@ -138,3 +138,146 @@ def test_end_to_end_imagined_bptt_and_ppo_cpu_step() -> None:
     stats = trainer.train_iteration()
     assert stats["env_steps"] == 32.0
     assert stats["grad_norm_pre_clip"] >= 0.0
+
+
+def test_learner_step_zero_host_tensor_allocations_after_warmup(monkeypatch: object) -> None:
+    """Verify WM + BPTT + Muon + EMA learner step makes zero torch.tensor/as_tensor host copies."""
+    from dao_wm.models.actor_critic import PolicyWithEMA
+    from dao_wm.optim.muon import build_hybrid_optimizer
+    from dao_wm.utils.replay_buffer import SequenceReplayBuffer
+
+    seed_everything(314)
+    wm = DifferentiableWorldModel(context_dim=8, hidden_dim=128, num_blocks=2)
+    online_actor = ResidualBallisticActor(goal_dim=6, context_dim=8, hidden_dims=(128, 64))
+    actor_ema = PolicyWithEMA(online_actor, tau_ema=0.975)
+    critic = ImaginedValueCritic(goal_dim=6, context_dim=8, hidden_dims=(64, 32))
+
+    wm_opt = build_hybrid_optimizer(wm, use_muon=True, muon_lr=3e-4, adamw_lr=3e-4)
+    actor_opt = build_hybrid_optimizer(online_actor, use_muon=True, muon_lr=3e-4, adamw_lr=3e-4)
+    critic_opt = torch.optim.AdamW(critic.parameters(), lr=3e-4)
+
+    replay = SequenceReplayBuffer(capacity_steps=24, num_envs=4, goal_dim=6, context_dim=8)
+    for t in range(16):
+        s = torch.randn((4, 29)) * 0.05
+        if t == 0:
+            s[:, 7:14] = 0.0
+        s[:, 14] = 0.062
+        s[:, 18] = 0.48
+        s[:, 19:23] = torch.tensor([1.0, 0.0, 0.0, 0.0])
+        replay.add(
+            state=s,
+            action=torch.zeros((4, 8)),
+            reward=torch.zeros(4),
+            next_state=s.clone(),
+            done=torch.zeros(4, dtype=torch.bool),
+            goal=torch.randn((4, 6)),
+            context=torch.randn((4, 8)),
+            prev_action=torch.zeros((4, 8)),
+        )
+
+    bptt_cfg = BPTTConfig(horizon=8, orientation_loss_weight=0.45)
+    pre_clip_buf = torch.zeros(())
+
+    def _step_fn() -> None:
+        seq = replay.sample_sequences(batch_size=8, seq_len=6)
+        wm_opt.zero_grad(set_to_none=False)
+        wm_loss, _, _ = wm.compute_multistep_loss(
+            states=seq["states"],
+            actions=seq["actions"],
+            next_states=seq["next_states"],
+            contexts=seq["contexts"],
+            valid_mask=seq["valid_mask"],
+        )
+        wm_loss.backward()
+        wm_opt.step()
+
+        init_b = replay.sample_initial_states(batch_size=8)
+        actor_opt.zero_grad(set_to_none=False)
+        critic_opt.zero_grad(set_to_none=False)
+        a_loss, c_loss, _ = compute_imagined_bptt_losses(
+            world_model=wm,
+            actor=online_actor,
+            critic=critic,
+            init_state=init_b["state"],
+            goal=init_b["goal"],
+            context=init_b["context"],
+            init_prev_action=init_b["prev_action"],
+            cfg=bptt_cfg,
+            pre_clip_norm_buffer=pre_clip_buf,
+        )
+        a_loss.backward()
+        actor_opt.step()
+        critic_opt.zero_grad(set_to_none=False)
+        c_loss.backward()
+        critic_opt.step()
+        actor_ema.update_ema()
+
+    # Run 2 warmup iterations to populate optimizer states and device constant caches.
+    _step_fn()
+    _step_fn()
+
+    def _forbid_host_copy(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("Forbidden host-to-device tensor copy during CUDA graph capture!")
+
+    mp = monkeypatch  # type: ignore[assignment]
+    mp.setattr(torch, "tensor", _forbid_host_copy)  # type: ignore[attr-defined]
+    mp.setattr(torch, "as_tensor", _forbid_host_copy)  # type: ignore[attr-defined]
+
+    # Third call simulates CUDA graph capture: must perform zero host tensor constructions.
+    _step_fn()
+
+    # Also verify goal_dim=3, use_muon=False, semi_implicit=False, and context-masked branches.
+    mp.undo()  # type: ignore[attr-defined]
+    wm2 = DifferentiableWorldModel(
+        context_dim=3, hidden_dim=64, num_blocks=2, semi_implicit=False, use_context=False
+    )
+    act2 = ResidualBallisticActor(
+        goal_dim=3, context_dim=3, hidden_dims=(64, 64), use_context=False, use_heft_history=False
+    )
+    crit2 = ImaginedValueCritic(goal_dim=3, context_dim=3, hidden_dims=(64, 32), use_context=False)
+    opt_w2 = build_hybrid_optimizer(wm2, use_muon=False)
+    opt_a2 = build_hybrid_optimizer(act2, use_muon=False)
+    rep2 = SequenceReplayBuffer(capacity_steps=16, num_envs=4, goal_dim=3, context_dim=3)
+    s2 = torch.zeros((4, 29))
+    s2[:, 14] = 0.066
+    s2[:, 18] = 0.48
+    s2[:, 19] = 1.0
+    for _ in range(10):
+        rep2.add(
+            s2,
+            torch.zeros((4, 8)),
+            torch.zeros(4),
+            s2.clone(),
+            torch.zeros(4),
+            torch.ones((4, 3)),
+            torch.zeros((4, 3)),
+        )
+
+    def _step_fn2() -> None:
+        sq = rep2.sample_sequences(4, 4)
+        opt_w2.zero_grad(set_to_none=False)
+        l_w, _, _ = wm2.compute_multistep_loss(
+            sq["states"], sq["actions"], sq["next_states"], sq["contexts"], sq["valid_mask"]
+        )
+        l_w.backward()
+        opt_w2.step()
+        ib = rep2.sample_initial_states(4)
+        opt_a2.zero_grad(set_to_none=False)
+        la, _, _ = compute_imagined_bptt_losses(
+            wm2,
+            act2,
+            crit2,
+            ib["state"],
+            ib["goal"],
+            ib["context"],
+            ib["prev_action"],
+            BPTTConfig(horizon=6, cotangent_clip_kappa=float("inf")),
+        )
+        la.backward()
+        opt_a2.step()
+
+    _step_fn2()
+    _step_fn2()
+    mp.setattr(torch, "tensor", _forbid_host_copy)  # type: ignore[attr-defined]
+    mp.setattr(torch, "as_tensor", _forbid_host_copy)  # type: ignore[attr-defined]
+    _step_fn2()

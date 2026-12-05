@@ -10,6 +10,7 @@ from torch import Tensor
 from dao_wm.envs.fr3_kinodynamics import (
     CONTROL_DT_SEC,
     apply_context_ablation_mask,
+    get_cached_constant,
     normalize_state_features,
 )
 
@@ -237,7 +238,9 @@ class DifferentiableWorldModel(nn.Module):
         next_g_vel = (next_g_pos - g_pos) / dt + 0.1 * g_vel + 0.1 * delta[..., 15:16]
 
         # Smooth contact-coupling gate: ~1 while grasped inside arm reach, -> 0 in free flight.
-        shoulder_pos = torch.tensor([0.0, 0.0, 0.333], device=state.device, dtype=state.dtype)
+        shoulder_pos = get_cached_constant(
+            "fr3_shoulder_pos", (0.0, 0.0, 0.333), state.device, state.dtype
+        )
         d_shoulder = torch.sqrt(torch.sum((p_obj - shoulder_pos) ** 2, dim=-1, keepdim=True) + 1e-6)
         grasp_gate = (
             torch.sigmoid(280.0 * (0.0745 - g_pos))
@@ -333,7 +336,9 @@ class DifferentiableWorldModel(nn.Module):
 
         diff_sq = (pred_seq - next_states) ** 2
         if diff_sq.shape[-1] == 29:
-            w_s = torch.as_tensor(WM_STATE_LOSS_WEIGHTS, device=states.device, dtype=states.dtype)
+            w_s = get_cached_constant(
+                "wm_state_loss_weights", WM_STATE_LOSS_WEIGHTS, states.device, states.dtype
+            )
             weighted_state_err = torch.sum(diff_sq * w_s, dim=-1)
             # Downweight post-impact floor bounces so capacity focuses on swing & flight.
             in_air_w = torch.where(next_states[..., 18] > 0.08, 1.0, 0.15)

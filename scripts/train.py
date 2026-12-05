@@ -453,7 +453,7 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
             else:
                 actor_ema.update_ema()
         elif use_cuda_graph and iteration == graph_capture_iter:
-            # Warm up cuBLAS and custom autograd workspaces on a non-default stream before capture.
+            # Warm up cuBLAS, constant caches, and custom autograd workspaces before capture.
             warmup_stream = torch.cuda.Stream()
             warmup_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(warmup_stream):
@@ -461,10 +461,17 @@ def _train_dao_wm(cfg_dict: dict[str, Any], env: Any, logger: TrainingTelemetryL
                     _learner_step()
             torch.cuda.current_stream().wait_stream(warmup_stream)
             torch.cuda.synchronize()
-            captured_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(captured_graph, stream=warmup_stream):
+            try:
+                candidate_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(candidate_graph, stream=warmup_stream):
+                    _learner_step()
+                torch.cuda.synchronize()
+                captured_graph = candidate_graph
+            except RuntimeError:
+                captured_graph = None
+                use_cuda_graph = False
+                torch.cuda.synchronize()
                 _learner_step()
-            torch.cuda.synchronize()
         elif captured_graph is not None:
             captured_graph.replay()
         else:
