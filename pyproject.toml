@@ -11,6 +11,7 @@ license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [
     { name = "Jeffrey Deng" },
+    { name = "Shrabin Bajracharya" },
 ]
 dependencies = [
     "torch>=2.4.0",

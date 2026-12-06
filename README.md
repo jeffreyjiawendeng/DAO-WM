@@ -6,6 +6,13 @@
 [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+**Jeffrey Deng** · **Shrabin Bajracharya**  
+*University of Massachusetts Amherst*
+
+<p align="center">
+  <img src="assets/docs/hero_multitask_rollout.gif" alt="DAO-WM Multi-Task Ballistic Rollouts on Franka Research 3" width="100%"/>
+</p>
+
 Official PyTorch and MuJoCo Warp implementation of **DAO-WM** (*Differentiable Arm-Object World Model*), a model-based policy optimization framework for high-speed 7-DoF dynamic ballistic manipulation on the **Franka Research 3 (FR3)** robot arm.
 
 Dynamic throwing through narrow 3D apertures exposes a fundamental gap between model-free reinforcement learning and open-loop imitation: contact release discontinuities break simulator gradients, zero-order policy gradients require prohibitive sample budgets to discover sparse target manifolds, and vision-language-action (VLA) chunk predictors act too slowly to correct sub-`20 ms` release timing errors. **DAO-WM** bridges this gap by learning a **symplectic semi-implicit residual world model** jointly over manipulator kinodynamics and 6-DoF projectile flight, enabling direct **$H=32$-step analytic Backpropagation Through Time (BPTT)** with **Hybrid Muon + AdamW** optimization at `50 Hz` closed-loop control rates.
@@ -49,11 +56,14 @@ flowchart LR
 
 DAO-WM is evaluated across three contact-to-flight physical regimes on a torque- and velocity-limited 7-DoF **Franka Research 3** (`200 Hz` physics integration at $\Delta t_{\text{sim}} = 5\text{ ms}$, `50 Hz` policy control at $\Delta t = 20\text{ ms}$, stochastic $[0, 2]$-substep gripper-release jitter, $|\boldsymbol{\tau}| \le [87, 87, 87, 87, 12, 12, 12]^\top\text{ N}\cdot\text{m}$):
 
-| Task | MJCF Scene | Projectile & Flight Dynamics | Target Aperture & Workspace |
-| :--- | :--- | :--- | :--- |
-| **`sphere_hoop`** | `scene_sphere_hoop.xml` | Rigid sphere ($R = 3.5\text{ cm}$, $m \in [0.10, 0.20]\text{ kg}$), quadratic air drag ($C_d = 0.47$) | Horizontal hoop ($R = 20\text{ cm}$), $\rho \in [1.20, 2.20]\text{ m}$, $z \in [0.30, 0.80]\text{ m}$ |
-| **`disc_slot`** | `scene_disc_slot.xml` | Cambered disc ($R = 11\text{ cm}$, $m \in [0.12, 0.22]\text{ kg}$), aerodynamic camber lift & dihedral trim | Narrow vertical slot ($40 \times 10\text{ cm}$, entry tilt $\le 12^\circ$), $\rho \in [1.40, 2.40]\text{ m}$ |
-| **`box_bin`** | `scene_box_bin.xml` | Articulated shell ($8\text{ cm}$ cube) with 3-axis internal spring-mass payload ($m \in [0.15, 0.35]\text{ kg}$) | Walled bin ($30 \times 30 \times 15\text{ cm}$), $\rho \in [1.10, 1.95]\text{ m}$, $z \in [0.15, 0.45]\text{ m}$ |
+| **Sphere Hoop Tossing (`99.5%`)** | **Aerodynamic Disc Slot (`47.6%`)** | **Compliant Box Bin (`88.8%`)** |
+| :---: | :---: | :---: |
+| <img src="assets/docs/render_sphere_hoop.png" alt="Sphere Hoop Tossing" width="100%"/> | <img src="assets/docs/render_disc_slot.png" alt="Aerodynamic Disc Slot" width="100%"/> | <img src="assets/docs/render_box_bin.png" alt="Compliant Box Bin" width="100%"/> |
+| Rigid sphere ($R = 3.5\text{ cm}$) into horizontal hoop ($R = 20\text{ cm}$) at $\rho \in [1.20, 2.20]\text{ m}$. | Cambered disc ($R = 11\text{ cm}$) with lift & dihedral trim into $40 \times 10\text{ cm}$ slot ($\le 12^\circ$ tilt). | Articulated shell with 3-axis internal spring-mass payload into $30 \times 30 \times 15\text{ cm}$ bin. |
+
+<p align="center">
+  <img src="assets/docs/fig7_multitask_filmstrip.png" alt="Multi-Task Rollout Progression" width="100%"/>
+</p>
 
 ### Success Rate Comparison (Mean $\pm$ SD Across 3 Seeds; $1{,}000$ Evaluation Episodes / Condition)
 
@@ -68,6 +78,10 @@ DAO-WM is evaluated across three contact-to-flight physical regimes on a torque-
 | DynamicVLA (Action-Chunk BC) | 0.0 ± 0.0% | 0.3 ± 0.2% | 10.3 ± 1.1% | 3.9 ± 0.3% |
 | Model-Free PPO | 0.0 ± 0.0% | 0.0 ± 0.0% | 0.0 ± 0.0% | 0.0 ± 0.0% |
 
+<p align="center">
+  <img src="assets/docs/fig6_ablation_pareto.png" alt="DAO-WM Architectural and Horizon Ablation" width="100%"/>
+</p>
+
 Across all tasks, **DAO-WM** maintains strict actuator torque compliance ($\max_j |\tau_j|/\tau_{\max,j} \le 1.00$) with `0.31 ms` per-step policy inference latency on a single GPU.
 
 ---
@@ -76,7 +90,9 @@ Across all tasks, **DAO-WM** maintains strict actuator torque compliance ($\max_
 
 ```text
 DAO-WM/
-├── assets/franka_fr3/          # FR3 MJCF physics scenes + 240k-triangle HD visual CAD meshes
+├── assets/
+│   ├── docs/                   # README rollout renders, filmstrips & benchmark visuals
+│   └── franka_fr3/             # FR3 MJCF physics scenes + 240k-triangle HD visual CAD meshes
 ├── configs/                    # Hydra hierarchical configs (env/, algo/, cluster/)
 ├── src/dao_wm/
 │   ├── envs/                   # FR3 kinodynamics, batched MuJoCo Warp & Isaac Lab wrappers
@@ -180,7 +196,7 @@ If you find DAO-WM useful in your research, please consider citing:
 ```bibtex
 @article{deng2026daowm,
   title   = {Ballistic Manipulation via Differentiable Arm-Object World Models},
-  author  = {Deng, Jeffrey Jiawen},
+  author  = {Deng, Jeffrey and Bajracharya, Shrabin},
   year    = {2026},
   url     = {https://github.com/jeffreyjiawendeng/DAO-WM}
 }
@@ -190,4 +206,4 @@ If you find DAO-WM useful in your research, please consider citing:
 
 ## License & Acknowledgements
 
-This codebase is released under the [MIT License](LICENSE). High-definition Franka Research 3 visual meshes in `assets/franka_fr3/meshes/` are adapted from [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) under their respective Apache-2.0 / BSD licenses (see [`assets/franka_fr3/meshes/LICENSE`](assets/franka_fr3/meshes/LICENSE)).
+This codebase is released under the [MIT License](LICENSE) (`Copyright (c) 2026 Jeffrey Deng and Shrabin Bajracharya`). High-definition Franka Research 3 visual meshes in `assets/franka_fr3/meshes/` are adapted from [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) under their respective Apache-2.0 / BSD licenses (see [`assets/franka_fr3/meshes/LICENSE`](assets/franka_fr3/meshes/LICENSE)).
