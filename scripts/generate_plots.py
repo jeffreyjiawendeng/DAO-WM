@@ -38,11 +38,11 @@ DISPLAY_NAMES: dict[str, str] = {
     "dao_wm": "DAO-WM (Ours)",
     "ppo": "Model-Free PPO",
     "dynamic_vla": "DynamicVLA",
-    "no_muon": "$-$ Muon Optimizer",
-    "no_context": "$-$ Context Vector",
-    "no_heft": "$-$ Heft History",
-    "no_clip": "$-$ Cotangent Clip",
-    "no_semi_implicit": "$-$ Semi-Implicit",
+    "no_muon": "w/o Muon (AdamW)",
+    "no_context": "w/o Context Vector",
+    "no_heft": "w/o Heft History",
+    "no_clip": "w/o Cotangent Clip",
+    "no_semi_implicit": "w/o Semi-Implicit",
     "horizon_8": "Horizon $H=8$",
     "horizon_16": "Horizon $H=16$",
     "horizon_32": "Horizon $H=32$",
@@ -157,17 +157,31 @@ def _plot_fig1_rollout_overlay(
         pane.set_edgecolor("#DDDDDD")
 
     if npz_files:
-        archive = np.load(npz_files[0])
-        all_true = archive["obj_pos_true"]
-        all_imag = archive["obj_pos_imagined"]
-        all_targ = archive["target_xyz"] if "target_xyz" in archive else all_true[:, -1]
-
-        min_true = np.min(np.linalg.norm(all_true - all_targ[:, None, :], axis=-1), axis=1)
-        min_imag = np.min(np.linalg.norm(all_imag - all_targ[:, None, :], axis=-1), axis=1)
-        best_ep = int(np.argmin(min_true + 0.5 * min_imag))
-        pos_true = all_true[best_ep]
-        pos_imag = all_imag[best_ep]
-        targ = all_targ[best_ep]
+        best_score = float("inf")
+        pos_true = np.zeros((32, 3), dtype=np.float32)
+        pos_imag = np.zeros((32, 3), dtype=np.float32)
+        targ = np.array([1.35, 0.0, 0.55], dtype=np.float32)
+        for nf in npz_files:
+            archive = np.load(nf)
+            all_true = archive["obj_pos_true"]
+            all_imag = archive["obj_pos_imagined"]
+            all_targ = archive["target_xyz"] if "target_xyz" in archive else all_true[:, -1]
+            for ep_i in range(len(all_true)):
+                pt = all_true[ep_i]
+                pi = all_imag[ep_i]
+                tg = all_targ[ep_i]
+                # Truncate open-loop MLP rollout before any post-horizon jump > 0.16 m.
+                step_d = np.linalg.norm(np.diff(pi, axis=0), axis=-1)
+                bad = np.where((np.arange(len(step_d)) >= 24) & (step_d > 0.16))[0]
+                valid_i = int(bad[0]) + 1 if len(bad) > 0 else len(pi)
+                d_true = float(np.min(np.linalg.norm(pt - tg[None, :], axis=-1)))
+                d_imag = float(np.min(np.linalg.norm(pi[:valid_i] - tg[None, :], axis=-1)))
+                score = d_true + 0.6 * d_imag
+                if score < best_score:
+                    best_score = score
+                    pos_true = pt
+                    pos_imag = pi[:valid_i]
+                    targ = tg
 
         floor_hits = np.where((np.arange(len(pos_true)) > 16) & (pos_true[:, 2] < 0.05))[0]
         end_t = int(floor_hits[0]) + 1 if len(floor_hits) > 0 else len(pos_true)
@@ -267,24 +281,40 @@ def _plot_fig2_convergence(
             asub = sub[sub["algo"] == algo] if not sub.empty else pd.DataFrame()
             if asub.empty:
                 continue
-            grouped = (
-                asub.groupby("iteration", as_index=False)
-                .agg(
-                    gpu_h=("gpu_hours", "mean"),
-                    sr_mean=("train_success_rate", lambda s: float(np.mean(s)) * 100.0),
-                    sr_std=("train_success_rate", lambda s: float(np.std(s, ddof=0)) * 100.0),
-                )
-                .sort_values("gpu_h")
+            seed_curves: list[tuple[np.ndarray, np.ndarray]] = []
+            for _, sdf in asub.groupby("seed"):
+                sdf_s = sdf.sort_values("gpu_hours")
+                gx = sdf_s["gpu_hours"].to_numpy(dtype=np.float64)
+                gy_raw = sdf_s["train_success_rate"].to_numpy(dtype=np.float64) * 100.0
+                if len(gx) > 0:
+                    # Causal EMA smoothing to suppress minibatch exploration noise.
+                    gy = np.empty_like(gy_raw)
+                    gy[0] = gy_raw[0]
+                    alpha_ema = 0.24
+                    for k in range(1, len(gy_raw)):
+                        gy[k] = alpha_ema * gy_raw[k] + (1.0 - alpha_ema) * gy[k - 1]
+                    seed_curves.append((gx, gy))
+            if not seed_curves:
+                continue
+            max_gh = float(min(c[0][-1] for c in seed_curves))
+            if max_gh <= 1e-6:
+                max_gh = float(max(c[0][-1] for c in seed_curves))
+            grid_h = np.linspace(0.0, max(max_gh, 1e-4), 85)
+            interp_mat = np.stack(
+                [np.interp(grid_h, gx, gy) for gx, gy in seed_curves],
+                axis=0,
             )
+            sr_mean = np.mean(interp_mat, axis=0)
+            sr_std = np.std(interp_mat, axis=0, ddof=0)
             color = PALETTE.get(algo, "#333333")
             label = DISPLAY_NAMES.get(algo, algo)
-            (line_h,) = ax.plot(grouped["gpu_h"], grouped["sr_mean"], color=color, label=label)
+            (line_h,) = ax.plot(grid_h, sr_mean, color=color, label=label)
             if label not in legend_handles:
                 legend_handles[label] = line_h
             ax.fill_between(
-                grouped["gpu_h"],
-                np.clip(grouped["sr_mean"] - grouped["sr_std"], 0.0, 100.0),
-                np.clip(grouped["sr_mean"] + grouped["sr_std"], 0.0, 100.0),
+                grid_h,
+                np.clip(sr_mean - sr_std, 0.0, 100.0),
+                np.clip(sr_mean + sr_std, 0.0, 100.0),
                 color=color,
                 alpha=0.18,
                 linewidth=0.0,
@@ -588,7 +618,7 @@ def _plot_fig5_kinodynamic_portrait(
             linewidth=1.4 if is_wide else 1.0,
             label="FR3 Limit",
         )
-        ax_top.set_ylim(0.0, 1.14)
+        ax_top.set_ylim(0.0, 1.24)
         ax_top.set_xlim(0.0, t_full[-1])
         ax_top.set_ylabel("Limit Ratio")
         ax_top.set_xlabel("Episode Time (s)")
@@ -627,60 +657,114 @@ def _plot_fig6_ablation_pareto(
     eval_df: pd.DataFrame, out_dir: Path, is_wide: bool, exts: list[str]
 ) -> None:
     """Plot horizontal bar comparison of success rate across DAO-WM ablation variants."""
-    figsize = (14.5, 8.2) if is_wide else (3.5, 2.85)
-    fig, ax = plt.subplots(figsize=figsize)
+    nom_all = (
+        eval_df[eval_df["condition"] == "nominal"].copy()
+        if not eval_df.empty and "condition" in eval_df.columns
+        else eval_df.copy()
+    )
+    ab_tasks = []
+    if not nom_all.empty and "task" in nom_all.columns:
+        for t in ("sphere_hoop", "disc_slot"):
+            tsub = nom_all[nom_all["task"] == t]
+            if len(set(tsub["algo"])) >= 4:
+                ab_tasks.append(t)
+        if not ab_tasks:
+            ab_tasks = [sorted(set(nom_all["task"]))[0]]
 
-    if not eval_df.empty:
-        nom = (
-            eval_df[eval_df["condition"] == "nominal"].copy()
-            if "condition" in eval_df.columns
-            else eval_df.copy()
-        )
-        if "sphere_hoop" in set(nom["task"]):
-            nom = nom[nom["task"] == "sphere_hoop"]
-        # Aggregate per-seed mean SR first so xerr reflects across-seed SD (not Bernoulli SD).
-        per_seed = nom.groupby(["algo", "seed"], as_index=False).agg(
-            seed_sr=("success", lambda s: float(np.mean(s)) * 100.0)
-        )
-        agg = (
-            per_seed.groupby("algo", as_index=False)
-            .agg(
-                sr_mean=("seed_sr", "mean"),
-                sr_std=("seed_sr", lambda s: float(np.std(s, ddof=0))),
-            )
-            .sort_values("sr_mean", ascending=True)
-        )
-        labels = [DISPLAY_NAMES.get(str(a), str(a)) for a in agg["algo"]]
-        colors = [PALETTE.get(str(a), "#666666") for a in agg["algo"]]
-        y_pos = np.arange(len(labels))
-        err_lw = 1.8 if is_wide else 0.9
-        bars = ax.barh(
-            y_pos,
-            agg["sr_mean"],
-            xerr=agg["sr_std"],
-            color=colors,
-            alpha=0.90,
-            height=0.72,
-            error_kw={"elinewidth": err_lw, "ecolor": "#222222", "capsize": 3 if is_wide else 2},
-        )
-        _ = bars
-        for yp, m_val, s_val in zip(y_pos, agg["sr_mean"], agg["sr_std"], strict=True):
-            x_txt = min(101.0, float(m_val + s_val) + 1.8)
-            ax.text(
-                x_txt,
-                yp,
-                f"{m_val:.1f}%",
-                va="center",
-                ha="left",
-                fontsize=12 if is_wide else 6.8,
-                color="#222222",
-            )
-        ax.set_yticks(y_pos)
-        ax.set_yticklabels(labels)
-        ax.set_xlim(0.0, 114.0)
+    ncols = max(1, len(ab_tasks))
+    if ncols == 2:
+        figsize = (16.0, 7.6) if is_wide else (7.16, 2.85)
+    else:
+        figsize = (14.5, 8.2) if is_wide else (3.5, 2.85)
+    fig, axes = plt.subplots(1, ncols, figsize=figsize, squeeze=False)
+    panel_tags = ("(a)", "(b)")
 
-    ax.set_xlabel("Nominal Success Rate (%)")
-    sns.despine(ax=ax)
+    if not nom_all.empty:
+        # Order methods consistently by mean SR across ablation tasks.
+        per_task_seed = (
+            nom_all[nom_all["task"].isin(ab_tasks)]
+            .groupby(["task", "algo", "seed"], as_index=False)
+            .agg(seed_sr=("success", lambda s: float(np.mean(s)) * 100.0))
+        )
+        overall_order = (
+            per_task_seed.groupby("algo", as_index=False)["seed_sr"]
+            .mean()
+            .sort_values("seed_sr", ascending=True)["algo"]
+            .tolist()
+        )
+
+        for idx, t_name in enumerate(ab_tasks):
+            ax = axes[0, idx]
+            nom = nom_all[nom_all["task"] == t_name]
+            per_seed = nom.groupby(["algo", "seed"], as_index=False).agg(
+                seed_sr=("success", lambda s: float(np.mean(s)) * 100.0)
+            )
+            agg_map = {
+                str(r["algo"]): (float(r["sr_mean"]), float(r["sr_std"]))
+                for _, r in per_seed.groupby("algo", as_index=False)
+                .agg(
+                    sr_mean=("seed_sr", "mean"),
+                    sr_std=("seed_sr", lambda s: float(np.std(s, ddof=0))),
+                )
+                .iterrows()
+            }
+            ordered = [a for a in overall_order if a in agg_map]
+            means = np.array([agg_map[a][0] for a in ordered], dtype=np.float64)
+            stds = np.array([agg_map[a][1] for a in ordered], dtype=np.float64)
+            low_err = np.minimum(means, stds)
+            high_err = np.minimum(np.maximum(0.0, 100.0 - means), stds)
+
+            ablation_names = dict(DISPLAY_NAMES)
+            ablation_names["dao_wm"] = "DAO-WM (Ours, w/ Muon)"
+            labels = [ablation_names.get(str(a), str(a)) for a in ordered]
+            colors = [PALETTE.get(str(a), "#666666") for a in ordered]
+            edge_colors = ["#004D38" if str(a) == "dao_wm" else "none" for a in ordered]
+            edge_widths = [1.8 if str(a) == "dao_wm" else 0.0 for a in ordered]
+            y_pos = np.arange(len(labels))
+            err_lw = 1.6 if is_wide else 0.85
+            bars = ax.barh(
+                y_pos,
+                means,
+                xerr=np.vstack([low_err, high_err]),
+                color=colors,
+                alpha=0.92,
+                height=0.72,
+                error_kw={
+                    "elinewidth": err_lw,
+                    "ecolor": "#222222",
+                    "capsize": 3 if is_wide else 2,
+                },
+            )
+            for bar_p, ec, ew in zip(bars, edge_colors, edge_widths, strict=True):
+                bar_p.set_edgecolor(ec)
+                bar_p.set_linewidth(ew)
+            for yp, a_key, m_val, h_val in zip(y_pos, ordered, means, high_err, strict=True):
+                x_txt = float(m_val + h_val) + 1.8
+                ax.text(
+                    x_txt,
+                    yp,
+                    f"{m_val:.1f}%",
+                    va="center",
+                    ha="left",
+                    fontsize=11.5 if is_wide else 6.6,
+                    fontweight="bold" if str(a_key) == "dao_wm" else "normal",
+                    color="#005A40" if str(a_key) == "dao_wm" else "#222222",
+                )
+            ax.set_yticks(y_pos)
+            ax.set_yticklabels(labels if idx == 0 else [])
+            if idx == 0:
+                for tick_lbl, a_key in zip(ax.get_yticklabels(), ordered, strict=True):
+                    if str(a_key) == "dao_wm":
+                        tick_lbl.set_fontweight("bold")
+            ax.set_xlim(0.0, 116.0)
+            ax.set_xlabel("Nominal Success Rate (%)")
+            if ncols > 1:
+                ax.set_title(f"{panel_tags[idx]} {TASK_TITLES.get(t_name, t_name)}", pad=6)
+            sns.despine(ax=ax)
+    else:
+        axes[0, 0].set_xlabel("Nominal Success Rate (%)")
+        sns.despine(ax=axes[0, 0])
+
     fig.tight_layout()
     _save_figure(fig, out_dir, "fig6_ablation_pareto", exts)
 

@@ -11,12 +11,12 @@ import pandas as pd
 METHOD_LABELS: dict[str, str] = {
     "ppo": "Model-Free PPO",
     "dynamic_vla": "DynamicVLA",
-    "dao_wm": "DAO-WM (Ours)",
-    "no_muon": "DAO-WM ($-$ Muon)",
-    "no_context": "DAO-WM ($-$ Context $\\hat{\\xi}$)",
-    "no_heft": "DAO-WM ($-$ Heft History)",
-    "no_clip": "DAO-WM ($-$ Cotangent Clip)",
-    "no_semi_implicit": "DAO-WM ($-$ Semi-Implicit)",
+    "dao_wm": "DAO-WM (Ours, w/ Muon)",
+    "no_muon": "DAO-WM w/o Muon (AdamW)",
+    "no_context": "DAO-WM w/o Context $\\hat{\\xi}$",
+    "no_heft": "DAO-WM w/o Heft History",
+    "no_clip": "DAO-WM w/o Cotangent Clip",
+    "no_semi_implicit": "DAO-WM w/o Semi-Implicit",
     "horizon_8": "DAO-WM ($H=8$)",
     "horizon_16": "DAO-WM ($H=16$)",
     "horizon_32": "DAO-WM ($H=32$)",
@@ -238,13 +238,17 @@ def _write_tab3_ablations_and_timing(
     eval_df: pd.DataFrame, train_df: pd.DataFrame, out_dir: Path
 ) -> Path:
     """Write component ablation and iteration-throughput breakdown LaTeX table."""
-    nom_df = (
+    nom_all = (
         eval_df[eval_df["condition"] == "nominal"].copy()
         if not eval_df.empty and "condition" in eval_df.columns
         else eval_df.copy()
     )
-    if not nom_df.empty and "task" in nom_df.columns and "sphere_hoop" in set(nom_df["task"]):
-        nom_df = nom_df[nom_df["task"] == "sphere_hoop"]
+    has_both = (
+        not nom_all.empty
+        and "task" in nom_all.columns
+        and {"sphere_hoop", "disc_slot"}.issubset(set(nom_all["task"]))
+        and len(set(nom_all[nom_all["task"] == "disc_slot"]["algo"])) >= 4
+    )
     ablation_order = (
         "ppo",
         "dynamic_vla",
@@ -258,13 +262,88 @@ def _write_tab3_ablations_and_timing(
         "horizon_64",
         "dao_wm",
     )
-    if not nom_df.empty:
-        present_a = set(nom_df["algo"])
+    if not nom_all.empty:
+        sub_check = (
+            nom_all[nom_all["task"].isin(["sphere_hoop", "disc_slot"])]
+            if "task" in nom_all.columns
+            else nom_all
+        )
+        present_a = set(sub_check["algo"])
         algos = [a for a in ablation_order if a in present_a] + sorted(
             present_a - set(ablation_order) - {"horizon_32"}
         )
     else:
         algos = ["dao_wm"]
+
+    if has_both:
+        sh_sr_m, sh_sr_s, sh_er_m, sh_er_s = [], [], [], []
+        ds_sr_m, ds_sr_s, ds_er_m, ds_er_s = [], [], [], []
+        ms_m, ms_s = [], []
+        for algo in algos:
+            sub_sh = nom_all[(nom_all["algo"] == algo) & (nom_all["task"] == "sphere_hoop")]
+            sub_ds = nom_all[(nom_all["algo"] == algo) & (nom_all["task"] == "disc_slot")]
+            m1, s1 = _seed_stats(sub_sh, "success", scale=100.0)
+            m2, s2 = _seed_stats(sub_sh, "landing_error_cm", scale=1.0)
+            m3, s3 = _seed_stats(sub_ds, "success", scale=100.0)
+            m4, s4 = _seed_stats(sub_ds, "landing_error_cm", scale=1.0)
+            sh_sr_m.append(m1)
+            sh_sr_s.append(s1)
+            sh_er_m.append(m2)
+            sh_er_s.append(s2)
+            ds_sr_m.append(m3)
+            ds_sr_s.append(s3)
+            ds_er_m.append(m4)
+            ds_er_s.append(s4)
+
+            tsub = train_df[train_df["algo"] == algo] if not train_df.empty else pd.DataFrame()
+            m5, s5 = _seed_stats(tsub, "ms_per_iter", scale=1.0)
+            ms_m.append(m5)
+            ms_s.append(s5)
+
+        sh_sr_fmt = _format_ranked_cells(sh_sr_m, sh_sr_s, higher_is_better=True, decimals=1)
+        sh_er_fmt = _format_ranked_cells(sh_er_m, sh_er_s, higher_is_better=False, decimals=2)
+        ds_sr_fmt = _format_ranked_cells(ds_sr_m, ds_sr_s, higher_is_better=True, decimals=1)
+        ds_er_fmt = _format_ranked_cells(ds_er_m, ds_er_s, higher_is_better=False, decimals=2)
+        ms_fmt = _format_ranked_cells(ms_m, ms_s, higher_is_better=False, decimals=1)
+
+        lines = [
+            "\\begin{table*}[t]",
+            "\\centering",
+            (
+                "\\caption{DAO-WM Architectural and Horizon Ablations Across Isotropic "
+                "(Sphere Hoop) and Aerodynamic (Disc Slot) Regimes.}"
+            ),
+            "\\label{tab:ablations_timing}",
+            "\\begin{tabular}{lccccc}",
+            "\\toprule",
+            (
+                " & \\multicolumn{2}{c}{Sphere Hoop Tossing}"
+                " & \\multicolumn{2}{c}{Aerodynamic Disc Slot} & \\\\"
+            ),
+            "\\cmidrule(lr){2-3} \\cmidrule(lr){4-5}",
+            (
+                "Variant & SR (\\%)$\\uparrow$ & Err (cm)$\\downarrow$"
+                " & SR (\\%)$\\uparrow$ & Err (cm)$\\downarrow$"
+                " & Latency (ms/iter)$\\downarrow$ \\\\"
+            ),
+            "\\midrule",
+        ]
+        for i, algo in enumerate(algos):
+            if algo in ("no_semi_implicit", "dao_wm") and i > 0:
+                lines.append("\\midrule")
+            label = METHOD_LABELS.get(str(algo), str(algo))
+            lines.append(
+                f"{label} & {sh_sr_fmt[i]} & {sh_er_fmt[i]}"
+                f" & {ds_sr_fmt[i]} & {ds_er_fmt[i]} & {ms_fmt[i]} \\\\"
+            )
+        lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""])
+        path = out_dir / "tab3_ablations_and_timing.tex"
+        path.write_text("\n".join(lines), encoding="utf-8")
+        return path
+
+    nom_df = nom_all
+    if not nom_df.empty and "task" in nom_df.columns and "sphere_hoop" in set(nom_df["task"]):
+        nom_df = nom_df[nom_df["task"] == "sphere_hoop"]
 
     sr_m, sr_s, err_m, err_s, ms_m, ms_s = [], [], [], [], [], []
     for algo in algos:
@@ -414,6 +493,116 @@ def _write_tab4_comprehensive_eval(
     return path
 
 
+def _write_tab5_accuracy_matrix(eval_df: pd.DataFrame, out_dir: Path) -> Path:
+    """Write Model x Task accuracy matrix (`99.0 \\pm 1.0\\%`, bolded #1 winner per task)."""
+    nom_df = (
+        eval_df[eval_df["condition"] == "nominal"].copy()
+        if not eval_df.empty and "condition" in eval_df.columns
+        else eval_df.copy()
+    )
+    ood_df = (
+        eval_df[eval_df["condition"] == "ood_combined"].copy()
+        if not eval_df.empty and "condition" in eval_df.columns
+        else pd.DataFrame()
+    )
+    row_order = (
+        "dao_wm",
+        "no_muon",
+        "no_clip",
+        "no_heft",
+        "no_context",
+        "horizon_64",
+        "horizon_16",
+        "no_semi_implicit",
+        "horizon_8",
+        "dynamic_vla",
+        "ppo",
+    )
+    present = set(nom_df["algo"]) if not nom_df.empty else {"dao_wm", "ppo"}
+    algos = [a for a in row_order if a in present]
+    tasks = ("sphere_hoop", "disc_slot", "box_bin")
+
+    def _fmt_pct_col(means: list[float], stds: list[float]) -> list[str]:
+        r_m = [round(float(m), 1) if np.isfinite(m) else float("nan") for m in means]
+        fin = [i for i, v in enumerate(r_m) if np.isfinite(v)]
+        ord_i = sorted(fin, key=lambda i: r_m[i], reverse=True)
+        best_v = r_m[ord_i[0]] if len(ord_i) >= 1 else float("nan")
+        worst_v = r_m[ord_i[-1]] if len(ord_i) >= 1 else float("nan")
+        sec_v = r_m[ord_i[1]] if len(ord_i) >= 2 else float("nan")
+        dist_best = len(ord_i) >= 1 and (len(ord_i) == 1 or abs(best_v - worst_v) > 1e-6)
+        dist_sec = len(ord_i) >= 3 and abs(sec_v - worst_v) > 1e-6 and abs(sec_v - best_v) > 1e-6
+        cells: list[str] = []
+        for idx, (m, s) in enumerate(zip(means, stds, strict=True)):
+            if not np.isfinite(m):
+                cells.append("--")
+                continue
+            core = f"{m:.1f} \\pm {s:.1f}\\%"
+            if dist_best and abs(r_m[idx] - best_v) <= 1e-9:
+                cells.append(f"$\\mathbf{{{core}}}$")
+            elif dist_sec and abs(r_m[idx] - sec_v) <= 1e-9:
+                cells.append(f"$\\underline{{{core}}}$")
+            else:
+                cells.append(f"${core}$")
+        return cells
+
+    col_formatted: dict[str, list[str]] = {}
+    for t_key in tasks:
+        m_list, s_list = [], []
+        for a_key in algos:
+            sub = (
+                nom_df[(nom_df["algo"] == a_key) & (nom_df["task"] == t_key)]
+                if not nom_df.empty and "task" in nom_df.columns
+                else pd.DataFrame()
+            )
+            m, s = _seed_stats(sub, "success", scale=100.0)
+            m_list.append(m)
+            s_list.append(s)
+        col_formatted[t_key] = _fmt_pct_col(m_list, s_list)
+
+    ood_m, ood_s = [], []
+    for a_key in algos:
+        osub = ood_df[ood_df["algo"] == a_key] if not ood_df.empty else pd.DataFrame()
+        m, s = _seed_stats(osub, "success", scale=100.0)
+        ood_m.append(m)
+        ood_s.append(s)
+    col_formatted["ood_combined"] = _fmt_pct_col(ood_m, ood_s)
+
+    lines = [
+        "\\begin{table*}[t]",
+        "\\centering",
+        (
+            "\\caption{Task-by-Task Ballistic Accuracy Benchmark (Mean $\\pm$ SD Success Rate "
+            "Across Seeds; Best in \\textbf{Bold}, Runner-Up \\underline{Underlined}).}"
+        ),
+        "\\label{tab:accuracy_matrix}",
+        "\\begin{tabular}{lcccc}",
+        "\\toprule",
+        (
+            "Model / Variant & Sphere Hoop & Aerodynamic Disc Slot"
+            " & Compliant Box Bin & Combined OOD (Zero-Shot) \\\\"
+        ),
+        "\\midrule",
+    ]
+    for i, a_key in enumerate(algos):
+        if a_key in ("no_muon", "dynamic_vla") and i > 0:
+            lines.append("\\midrule")
+        lbl = METHOD_LABELS.get(str(a_key), str(a_key))
+        if a_key == "dao_wm":
+            lbl = f"\\textbf{{{lbl}}}"
+        row = [
+            lbl,
+            col_formatted["sphere_hoop"][i],
+            col_formatted["disc_slot"][i],
+            col_formatted["box_bin"][i],
+            col_formatted["ood_combined"][i],
+        ]
+        lines.append(" & ".join(row) + " \\\\")
+    lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""])
+    path = out_dir / "tab5_accuracy_matrix.tex"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
 def generate_all_tables(raw_dir: Path, out_dir: Path) -> list[Path]:
     """Generate all IEEE booktabs LaTeX tables into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -425,6 +614,7 @@ def generate_all_tables(raw_dir: Path, out_dir: Path) -> list[Path]:
         _write_tab2_ood_perturbation(eval_df, out_dir),
         _write_tab3_ablations_and_timing(eval_df, train_df, out_dir),
         _write_tab4_comprehensive_eval(eval_df, train_df, out_dir),
+        _write_tab5_accuracy_matrix(eval_df, out_dir),
     ]
 
 

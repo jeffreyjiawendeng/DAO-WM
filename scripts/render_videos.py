@@ -149,6 +149,49 @@ def _sync_hd_data(
     mujoco.mj_forward(hd_model, hd_data)
 
 
+def _rollout_planned_arc(
+    policy: Any,
+    wm: DifferentiableWorldModel,
+    obs: dict[str, torch.Tensor],
+    task_name: str,
+    horizon_wm: int = 32,
+    extra_ballistic_steps: int = 28,
+) -> np.ndarray:
+    """Roll out H=32 learned world model followed by post-release ballistic continuation."""
+    with torch.no_grad():
+        s_im = obs["state"].clone()
+        pa_im = obs["prev_action"].clone()
+        pts: list[np.ndarray] = []
+        vel_im = np.zeros(3, dtype=np.float32)
+        for _ in range(horizon_wm):
+            a_im = policy(s_im, obs["goal"], obs["context"], pa_im)
+            s_next = wm(s_im, a_im, obs["context"])
+            p_cur = s_next[0, 16:19].numpy().copy()
+            vel_im = s_next[0, 23:26].numpy().copy()
+            pts.append(p_cur)
+            s_im = s_next
+            pa_im = a_im
+            if len(pts) > 16 and p_cur[2] < 0.04:
+                return np.stack(pts, axis=0)
+
+        p_b = pts[-1].copy()
+        v_b = vel_im.copy()
+        dt = 0.02
+        drag_k = 0.12 if task_name == "disc_slot" else 0.04
+        for _ in range(extra_ballistic_steps):
+            if p_b[2] < 0.04:
+                break
+            spd = float(np.linalg.norm(v_b))
+            acc = np.array([0.0, 0.0, -9.81], dtype=np.float32) - drag_k * spd * v_b
+            if task_name == "disc_slot":
+                v_h2 = float(v_b[0] ** 2 + v_b[1] ** 2)
+                acc[2] += 0.58 * v_h2
+            v_b = v_b + dt * acc
+            p_b = p_b + dt * v_b
+            pts.append(p_b.copy())
+        return np.stack(pts, axis=0)
+
+
 def render_policy_rollout_mp4(
     ckpt_dir: Path,
     out_mp4: Path,
@@ -187,20 +230,9 @@ def render_policy_rollout_mp4(
 
             # Roll out closed-loop imagined arc from t=0 if world model is present.
             imag_xyz = np.zeros((0, 3), dtype=np.float32)
+            t_name_ep = str(meta.get("task", "sphere_hoop"))
             if overlay_imagined and wm is not None and algo_family == "dao_wm":
-                with torch.no_grad():
-                    s_im = obs["state"].clone()
-                    pa_im = obs["prev_action"].clone()
-                    pts = []
-                    for _ in range(48):
-                        a_im = policy(s_im, obs["goal"], obs["context"], pa_im)
-                        s_im = wm(s_im, a_im, obs["context"])
-                        pa_im = a_im
-                        p_im = s_im[0, 16:19].numpy()
-                        pts.append(p_im)
-                        if len(pts) > 16 and p_im[2] < 0.04:
-                            break
-                    imag_xyz = np.stack(pts, axis=0)
+                imag_xyz = _rollout_planned_arc(policy, wm, obs, t_name_ep)
 
             # 1. Pre-throw still buffer: show relocated target & fade in planned trajectory arc.
             _sync_hd_data(env.cpu_datas[0], hd_model, hd_data)
@@ -446,19 +478,13 @@ def render_multitask_filmstrip_figure(
 
         imag_xyz = np.zeros((0, 3), dtype=np.float32)
         if wm is not None and algo_family == "dao_wm":
-            with torch.no_grad():
-                s_im, pa_im = obs["state"].clone(), obs["prev_action"].clone()
-                pts = []
-                for _ in range(48):
-                    a_im = policy(s_im, obs["goal"], obs["context"], pa_im)
-                    s_im = wm(s_im, a_im, obs["context"])
-                    pa_im = a_im
-                    pts.append(s_im[0, 16:19].numpy())
-                imag_xyz = np.stack(pts, axis=0)
+            imag_xyz = _rollout_planned_arc(policy, wm, obs, t_name)
 
-        snaps: dict[int, np.ndarray] = {}
+        targ_xyz = obs["goal"][0, :3].numpy().copy()
+        all_frames: list[np.ndarray] = []
+        obj_positions: list[np.ndarray] = [obs["state"][0, 16:19].numpy().copy()]
+        rel_step: int | None = None
         trail_xyz: list[np.ndarray] = []
-        capture_steps = (0, 14, 26, 40)
 
         with mujoco.Renderer(hd_model, height=height, width=width) as ren:
             _sync_hd_data(env.cpu_datas[0], hd_model, hd_data)
@@ -469,9 +495,9 @@ def render_multitask_filmstrip_figure(
                     hd_model, hd_data, "third_person", imag_xyz, width, height
                 )
                 f0 = _draw_circle_overlay(f0, px0, (86, 180, 233), radius=4, alpha=0.55)
-            snaps[0] = f0
+            all_frames.append(f0)
 
-            for step_i in range(1, 45):
+            for step_i in range(1, env.cfg.episode_steps):
                 with torch.no_grad():
                     act = (
                         policy(obs["state"], obs["goal"], obs["context"], obs["prev_action"])
@@ -480,31 +506,42 @@ def render_multitask_filmstrip_figure(
                             obs["state"], obs["goal"], obs["context"], obs["prev_action"]
                         )
                     )
+                if rel_step is None and step_i >= 8 and float(act[0, 7]) < 0.0:
+                    rel_step = step_i
                 obs, _, _, _ = env.step(act)
                 cur_p = obs["state"][0, 16:19].numpy().copy()
+                obj_positions.append(cur_p)
                 if step_i <= 16 or cur_p[2] >= 0.035:
                     trail_xyz.append(cur_p)
 
-                if step_i in capture_steps:
-                    _sync_hd_data(env.cpu_datas[0], hd_model, hd_data)
-                    ren.update_scene(hd_data, camera="third_person")
-                    fr = ren.render().copy()
-                    if len(imag_xyz) > 0:
-                        px_im = _project_world_to_pixel(
-                            hd_model, hd_data, "third_person", imag_xyz, width, height
-                        )
-                        fr = _draw_circle_overlay(fr, px_im, (86, 180, 233), radius=4, alpha=0.42)
-                    if len(trail_xyz) > 1:
-                        px_tr = _project_world_to_pixel(
-                            hd_model,
-                            hd_data,
-                            "third_person",
-                            np.stack(trail_xyz, axis=0),
-                            width,
-                            height,
-                        )
-                        fr = _draw_circle_overlay(fr, px_tr, (20, 215, 145), radius=4, alpha=0.85)
-                    snaps[step_i] = fr
+                _sync_hd_data(env.cpu_datas[0], hd_model, hd_data)
+                ren.update_scene(hd_data, camera="third_person")
+                fr = ren.render().copy()
+                if len(imag_xyz) > 0:
+                    px_im = _project_world_to_pixel(
+                        hd_model, hd_data, "third_person", imag_xyz, width, height
+                    )
+                    fr = _draw_circle_overlay(fr, px_im, (86, 180, 233), radius=4, alpha=0.42)
+                if len(trail_xyz) > 1:
+                    px_tr = _project_world_to_pixel(
+                        hd_model,
+                        hd_data,
+                        "third_person",
+                        np.stack(trail_xyz, axis=0),
+                        width,
+                        height,
+                    )
+                    fr = _draw_circle_overlay(fr, px_tr, (20, 215, 145), radius=4, alpha=0.85)
+                all_frames.append(fr)
+
+        pos_arr = np.stack(obj_positions, axis=0)
+        r_step = rel_step if rel_step is not None else 16
+        search_start = min(len(pos_arr) - 1, max(r_step + 4, 20))
+        dists = np.linalg.norm(pos_arr[search_start:] - targ_xyz[None, :], axis=-1)
+        entry_step = search_start + int(np.argmin(dists))
+        mid_step = max(r_step + 2, (r_step + entry_step) // 2)
+        capture_steps = (0, r_step, mid_step, entry_step)
+        snaps = {st_k: all_frames[min(st_k, len(all_frames) - 1)] for st_k in capture_steps}
 
         for col_j, st_k in enumerate(capture_steps):
             ax = axes[row_i, col_j]

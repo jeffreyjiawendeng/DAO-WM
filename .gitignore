@@ -244,6 +244,7 @@ warp_cache/
 *.mp4
 *.sif
 *.tar.gz
+*.zip
 backup_*/
 MUJOCO_LOG.TXT
-
+.backups/
