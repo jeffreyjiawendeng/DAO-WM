@@ -10,17 +10,18 @@ import pandas as pd
 
 METHOD_LABELS: dict[str, str] = {
     "ppo": "Model-Free PPO",
-    "dynamic_vla": "DynamicVLA",
-    "dao_wm": "DAO-WM (Ours, w/ Muon)",
-    "no_muon": "DAO-WM w/o Muon (AdamW)",
-    "no_context": "DAO-WM w/o Context $\\hat{\\xi}$",
-    "no_heft": "DAO-WM w/o Heft History",
-    "no_clip": "DAO-WM w/o Cotangent Clip",
-    "no_semi_implicit": "DAO-WM w/o Semi-Implicit",
-    "horizon_8": "DAO-WM ($H=8$)",
-    "horizon_16": "DAO-WM ($H=16$)",
-    "horizon_32": "DAO-WM ($H=32$)",
-    "horizon_64": "DAO-WM ($H=64$)",
+    "dynamic_vla": "AC-BC",
+    "dao_wm": "DAO-WM (Ours)",
+    "muon_unscaled": "w/o Muon RMS scale",
+    "no_muon": "w/o Muon (AdamW)",
+    "no_context": "w/o context ($\\boldsymbol{\\xi}=\\mathbf{0}$)",
+    "no_heft": "w/o mass context ($\\tilde{m}=0$)",
+    "no_clip": "w/o cotangent clip",
+    "no_semi_implicit": "w/o structured integration",
+    "horizon_8": "Horizon $H=8$",
+    "horizon_16": "Horizon $H=16$",
+    "horizon_32": "Horizon $H=32$",
+    "horizon_64": "Horizon $H=64$",
 }
 
 
@@ -152,9 +153,9 @@ def _write_tab1_main_benchmark(
         "\\begin{tabular}{lccccccccc}",
         "\\toprule",
         (
-            " & \\multicolumn{3}{c}{Sphere Hoop Tossing}"
-            " & \\multicolumn{3}{c}{Aerodynamic Disc Slot}"
-            " & \\multicolumn{3}{c}{Compliant Box Bin} \\\\"
+            " & \\multicolumn{3}{c}{Sphere-Hoop}"
+            " & \\multicolumn{3}{c}{Disc-Slot}"
+            " & \\multicolumn{3}{c}{Box-Bin} \\\\"
         ),
         "\\cmidrule(lr){2-4} \\cmidrule(lr){5-7} \\cmidrule(lr){8-10}",
         (
@@ -213,8 +214,8 @@ def _write_tab2_ood_perturbation(eval_df: pd.DataFrame, out_dir: Path) -> Path:
         "\\begin{table}[t]",
         "\\centering",
         (
-            "\\caption{Zero-Shot Physical Generalization Success Rate (\\%) "
-            "Under $\\pm 30\\%$ Perturbations.}"
+            "\\caption{Success Rate (\\%) Across Physical Stress Regimes "
+            "($\\pm 30\\%$ Mass and $+30\\%$ Drag Offsets; Mean $\\pm$ SD, $n=3$ Seeds).}"
         ),
         "\\label{tab:ood_perturbation}",
         "\\begin{tabular}{lccccc}",
@@ -257,6 +258,7 @@ def _write_tab3_ablations_and_timing(
         "no_context",
         "no_heft",
         "no_muon",
+        "muon_unscaled",
         "horizon_8",
         "horizon_16",
         "horizon_64",
@@ -295,8 +297,20 @@ def _write_tab3_ablations_and_timing(
             ds_er_m.append(m4)
             ds_er_s.append(s4)
 
-            tsub = train_df[train_df["algo"] == algo] if not train_df.empty else pd.DataFrame()
-            m5, s5 = _seed_stats(tsub, "ms_per_iter", scale=1.0)
+            if algo in ("ppo", "dynamic_vla"):
+                m5, s5 = float("nan"), float("nan")
+            else:
+                tsub = train_df[train_df["algo"] == algo] if not train_df.empty else pd.DataFrame()
+                if not tsub.empty and "env_steps" in tsub.columns:
+                    # Restrict ms/iter to 4,096-world cluster runs for uniform throughput parity.
+                    big_runs = []
+                    for _, g_df in tsub.groupby(["task", "seed"]):
+                        diffs = g_df.sort_values("iteration")["env_steps"].diff().dropna()
+                        if len(diffs) > 0 and float(np.median(diffs)) >= 300000.0:
+                            big_runs.append(g_df)
+                    if big_runs:
+                        tsub = pd.concat(big_runs, ignore_index=True)
+                m5, s5 = _seed_stats(tsub, "ms_per_iter", scale=1.0)
             ms_m.append(m5)
             ms_s.append(s5)
 
@@ -310,16 +324,13 @@ def _write_tab3_ablations_and_timing(
             "\\begin{table*}[t]",
             "\\centering",
             (
-                "\\caption{DAO-WM Architectural and Horizon Ablations Across Isotropic "
-                "(Sphere Hoop) and Aerodynamic (Disc Slot) Regimes.}"
+                "\\caption{Architectural and Horizon Ablations Across Sphere-Hoop "
+                "and Disc-Slot (Mean $\\pm$ SD, $n=3$ Seeds).}"
             ),
             "\\label{tab:ablations_timing}",
             "\\begin{tabular}{lccccc}",
             "\\toprule",
-            (
-                " & \\multicolumn{2}{c}{Sphere Hoop Tossing}"
-                " & \\multicolumn{2}{c}{Aerodynamic Disc Slot} & \\\\"
-            ),
+            (" & \\multicolumn{2}{c}{Sphere-Hoop} & \\multicolumn{2}{c}{Disc-Slot} & \\\\"),
             "\\cmidrule(lr){2-3} \\cmidrule(lr){4-5}",
             (
                 "Variant & SR (\\%)$\\uparrow$ & Err (cm)$\\downarrow$"
@@ -460,16 +471,16 @@ def _write_tab4_comprehensive_eval(
         "\\begin{table*}[t]",
         "\\centering",
         (
-            "\\caption{Comprehensive Multi-Task Accuracy, OOD Robustness, Kinodynamic Safety, "
-            "and Control Latency Comparison (Mean $\\pm$ SD Across Seeds; Best in \\textbf{Bold}).}"
+            "\\caption{Multi-Task Accuracy, Stress-Regime Robustness, Kinodynamic Compliance, "
+            "and Step Latency (Mean $\\pm$ SD, $n=3$ Seeds; Best in \\textbf{Bold}).}"
         ),
         "\\label{tab:comprehensive_eval}",
         "\\begin{tabular}{lcccccc}",
         "\\toprule",
         (
-            "Method & Nominal SR (\\%)$\\uparrow$ & OOD SR (\\%)$\\uparrow$"
+            "Method & Nominal SR (\\%)$\\uparrow$ & Stress SR (\\%)$\\uparrow$"
             " & Landing Err (cm)$\\downarrow$ & Release Speed (m/s)"
-            " & Peak $|\\tau|/\\tau_{\\max}$ & Step Latency (ms)$\\downarrow$ \\\\"
+            " & Peak $|\\tau|/\\tau_{\\mathrm{max}}$ & Step Latency (ms)$\\downarrow$ \\\\"
         ),
         "\\midrule",
     ]
@@ -508,6 +519,7 @@ def _write_tab5_accuracy_matrix(eval_df: pd.DataFrame, out_dir: Path) -> Path:
     row_order = (
         "dao_wm",
         "no_muon",
+        "muon_unscaled",
         "no_clip",
         "no_heft",
         "no_context",
@@ -577,10 +589,7 @@ def _write_tab5_accuracy_matrix(eval_df: pd.DataFrame, out_dir: Path) -> Path:
         "\\label{tab:accuracy_matrix}",
         "\\begin{tabular}{lcccc}",
         "\\toprule",
-        (
-            "Model / Variant & Sphere Hoop & Aerodynamic Disc Slot"
-            " & Compliant Box Bin & Combined OOD (Zero-Shot) \\\\"
-        ),
+        ("Model / Variant & Sphere-Hoop & Disc-Slot & Box-Bin & Combined \\\\"),
         "\\midrule",
     ]
     for i, a_key in enumerate(algos):

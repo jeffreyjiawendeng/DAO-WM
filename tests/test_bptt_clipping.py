@@ -106,7 +106,7 @@ def test_end_to_end_imagined_bptt_and_ppo_cpu_step() -> None:
     s0 = torch.randn((16, 29), generator=gen)
     s0[:, 19:23] = torch.tensor([1.0, 0.0, 0.0, 0.0])
     goal = torch.randn((16, 3), generator=gen)
-    ctx = torch.randn((16, 3), generator=gen)
+    ctx = torch.randn((16, 2), generator=gen)
     prev_a = torch.zeros((16, 8))
     norm_buf = torch.zeros(())
 
@@ -226,8 +226,35 @@ def test_learner_step_zero_host_tensor_allocations_after_warmup(monkeypatch: obj
     # Third call simulates CUDA graph capture: must perform zero host tensor constructions.
     _step_fn()
 
-    # Also verify goal_dim=3, use_muon=False, semi_implicit=False, and context-masked branches.
+    # Verify all continuation modes ('learned_free_flight', 'analytic_ode', 'none') avoid copies.
     mp.undo()  # type: ignore[attr-defined]
+    for cont_mode in ("analytic_ode", "none"):
+        bptt_alt = BPTTConfig(horizon=8, continuation_mode=cont_mode, orientation_loss_weight=0.45)
+
+        def _alt_step(cfg_now: BPTTConfig = bptt_alt) -> None:
+            ib_alt = replay.sample_initial_states(batch_size=8)
+            actor_opt.zero_grad(set_to_none=False)
+            al, _, _ = compute_imagined_bptt_losses(
+                world_model=wm,
+                actor=online_actor,
+                critic=critic,
+                init_state=ib_alt["state"],
+                goal=ib_alt["goal"],
+                context=ib_alt["context"],
+                init_prev_action=ib_alt["prev_action"],
+                cfg=cfg_now,
+                pre_clip_norm_buffer=pre_clip_buf,
+            )
+            al.backward()
+            actor_opt.step()
+
+        _alt_step()
+        mp.setattr(torch, "tensor", _forbid_host_copy)  # type: ignore[attr-defined]
+        mp.setattr(torch, "as_tensor", _forbid_host_copy)  # type: ignore[attr-defined]
+        _alt_step()
+        mp.undo()  # type: ignore[attr-defined]
+
+    # Also verify goal_dim=3, use_muon=False, semi_implicit=False, and context-masked branches.
     wm2 = DifferentiableWorldModel(
         context_dim=3, hidden_dim=64, num_blocks=2, semi_implicit=False, use_context=False
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from dao_wm.models.actor_critic import GaussianPPOActorCritic
 
 @dataclass
 class PPOConfig:
-    """Hyperparameters for compute-matched model-free PPO baseline."""
+    """Hyperparameters for compute-matched PPO baselines (`ppo_scratch` and `ppo_warmstart`)."""
 
     horizon: int = 32
     num_minibatches: int = 4
@@ -26,14 +27,19 @@ class PPOConfig:
     discount_gamma: float = 0.99
     gae_lambda: float = 0.95
     vf_coef: float = 0.5
-    ent_coef: float = 0.002
+    ent_coef: float = 0.005
     max_grad_norm: float = 1.0
     lr: float = 3e-4
-    total_iterations: int = 2000
+    min_lr: float = 1e-5
+    max_lr: float = 1e-3
+    target_kl: float = 0.01
+    use_kl_adaptive_lr: bool = True
+    freeze_actor_iters: int = 0
+    total_iterations: int = 12000
 
 
 class PPOTrainer:
-    """On-policy GAE + Clipped PPO trainer operating directly on MJWarpBallisticEnv."""
+    """On-policy GAE + Clipped PPO trainer with empirical obs norm and KL-adaptive learning rate."""
 
     def __init__(
         self,
@@ -41,21 +47,27 @@ class PPOTrainer:
         policy: GaussianPPOActorCritic,
         cfg: PPOConfig,
     ) -> None:
-        """Allocate rollout buffers and configure cosine-annealed AdamW optimizer.
+        """Allocate rollout buffers and configure AdamW optimizer.
 
         Args:
             env: Batched ballistic manipulation environment.
-            policy: GaussianPPOActorCritic network on `env.device`.
+            policy: `GaussianPPOActorCritic` network on `env.device`.
             cfg: PPO hyperparameter configuration.
         """
         self.env = env
         self.device = env.device
         self.policy = policy.to(self.device)
         self.cfg = cfg
+        self.current_lr: float = float(cfg.lr)
+        self.iteration_count: int = 0
 
-        self.optimizer = torch.optim.AdamW(self.policy.parameters(), lr=cfg.lr, eps=1e-5)
-        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            self.optimizer, T_max=max(1, cfg.total_iterations), eta_min=cfg.lr * 0.1
+        self.optimizer = torch.optim.AdamW(self.policy.parameters(), lr=self.current_lr, eps=1e-5)
+        self.scheduler = (
+            None
+            if cfg.use_kl_adaptive_lr
+            else torch.optim.lr_scheduler.CosineAnnealingLR(
+                self.optimizer, T_max=max(1, cfg.total_iterations), eta_min=cfg.lr * 0.1
+            )
         )
 
         h = cfg.horizon
@@ -72,14 +84,26 @@ class PPOTrainer:
 
         self.cur_obs = self.env.reset()
         self.total_env_steps: int = 0
+        self.rolling_sr: deque[float] = deque(maxlen=20)
+        self.rolling_err: deque[float] = deque(maxlen=20)
+
+    def _set_optimizer_lr(self, new_lr: float) -> None:
+        """Update learning rate across all parameter groups."""
+        self.current_lr = float(max(self.cfg.min_lr, min(self.cfg.max_lr, new_lr)))
+        for pg in self.optimizer.param_groups:
+            pg["lr"] = self.current_lr
 
     def train_iteration(self) -> dict[str, float]:
         """Collect one H-step on-policy rollout across N worlds and run PPO epochs.
 
+        During `1 .. freeze_actor_iters` (used by `ppo_warmstart`), actor weights remain frozen
+        while only the value critic V and running empirical observation normalizer update.
+
         Returns:
-            Dictionary containing rolling episode success rate, landing error (cm),
-            pre-clip policy gradient norm, and total environment transitions.
+            Dictionary reporting `env_steps`, `train_success_rate`, `train_landing_err_cm`,
+            `grad_norm_pre_clip`, `pg_loss`, `vf_loss`, `approx_kl`, and `lr`.
         """
+        self.iteration_count += 1
         ep_successes: list[Tensor] = []
         ep_errors_cm: list[Tensor] = []
 
@@ -89,6 +113,8 @@ class PPOTrainer:
             goal = self.cur_obs["goal"]
             ctx = self.cur_obs["context"]
             prev_act = self.cur_obs["prev_action"]
+
+            self.policy.update_obs_norm(state, goal, ctx, prev_act)
 
             with torch.no_grad():
                 dist, val = self.policy.get_dist_and_value(state, goal, ctx, prev_act)
@@ -118,7 +144,7 @@ class PPOTrainer:
             self.cur_obs = next_obs
 
         with torch.no_grad():
-            _, next_value = self.policy.get_dist_and_value(
+            next_value = self.policy.forward_value(
                 self.cur_obs["state"],
                 self.cur_obs["goal"],
                 self.cur_obs["context"],
@@ -126,21 +152,33 @@ class PPOTrainer:
             )
             advantages, returns = self._compute_gae(next_value)
 
-        grad_norm = self._ppo_update(advantages, returns)
-        self.scheduler.step()
+        actor_frozen = self.iteration_count <= self.cfg.freeze_actor_iters
+        update_stats = self._ppo_update(advantages, returns, actor_frozen=actor_frozen)
+
+        if actor_frozen and self.iteration_count == self.cfg.freeze_actor_iters:
+            self.policy.enable_actor_obs_norm_preserving_outputs()
+
+        if self.scheduler is not None and not actor_frozen:
+            self.scheduler.step()
 
         if ep_successes:
-            sr = float(torch.cat(ep_successes).mean().item())
-            err_cm = float(torch.cat(ep_errors_cm).mean().item())
-        else:
-            sr = 0.0
-            err_cm = 100.0
+            batch_sr = float(torch.cat(ep_successes).mean().item())
+            batch_err = float(torch.cat(ep_errors_cm).mean().item())
+            self.rolling_sr.append(batch_sr)
+            self.rolling_err.append(batch_err)
+
+        sr = float(sum(self.rolling_sr) / len(self.rolling_sr)) if self.rolling_sr else 0.0
+        err_cm = float(sum(self.rolling_err) / len(self.rolling_err)) if self.rolling_err else 100.0
 
         return {
             "env_steps": float(self.total_env_steps),
             "train_success_rate": sr,
             "train_landing_err_cm": err_cm,
-            "grad_norm_pre_clip": grad_norm,
+            "grad_norm_pre_clip": update_stats["grad_norm"],
+            "pg_loss": update_stats["pg_loss"],
+            "vf_loss": update_stats["vf_loss"],
+            "approx_kl": update_stats["approx_kl"],
+            "lr": self.current_lr,
         }
 
     def _compute_gae(self, last_value: Tensor) -> tuple[Tensor, Tensor]:
@@ -167,15 +205,21 @@ class PPOTrainer:
         returns = advantages + self.values
         return advantages, returns
 
-    def _ppo_update(self, advantages: Tensor, returns: Tensor) -> float:
+    def _ppo_update(
+        self,
+        advantages: Tensor,
+        returns: Tensor,
+        actor_frozen: bool = False,
+    ) -> dict[str, float]:
         """Perform K epochs of shuffled minibatch clipped surrogate optimization.
 
         Args:
             advantages: Unnormalized advantage estimates, shape (H, N).
             returns: GAE value targets, shape (H, N).
+            actor_frozen: If True, freeze actor weights and update strictly the value critic.
 
         Returns:
-            Mean pre-clip global gradient norm across minibatch updates.
+            Dictionary containing `grad_norm`, `pg_loss`, `vf_loss`, and `approx_kl`.
         """
         self.policy.train()
         total_batch = self.cfg.horizon * self.env.num_envs
@@ -191,35 +235,100 @@ class PPOTrainer:
         b_ret = returns.reshape(total_batch)
 
         grad_norms: list[float] = []
+        pg_losses: list[float] = []
+        vf_losses: list[float] = []
+        kls: list[float] = []
+
         for _ in range(self.cfg.update_epochs):
             perm = torch.randperm(total_batch, device=self.device)
             for start in range(0, total_batch, mb_size):
                 idx = perm[start : start + mb_size]
-                mb_adv = b_adv[idx]
-                mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+                if actor_frozen:
+                    new_val = self.policy.forward_value(
+                        b_states[idx], b_goals[idx], b_ctxs[idx], b_prev_acts[idx]
+                    )
+                    vf_loss = F.mse_loss(new_val, b_ret[idx])
+                    loss = self.cfg.vf_coef * vf_loss
+                    self.optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    gnorm = nn.utils.clip_grad_norm_(
+                        self.policy.critic_net.parameters(), self.cfg.max_grad_norm
+                    )
+                    self.optimizer.step()
+                    grad_norms.append(float(gnorm.item()))
+                    pg_losses.append(0.0)
+                    vf_losses.append(float(vf_loss.detach().item()))
+                    kls.append(0.0)
+                else:
+                    mb_adv = b_adv[idx]
+                    mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
 
-                dist, new_val = self.policy.get_dist_and_value(
-                    b_states[idx], b_goals[idx], b_ctxs[idx], b_prev_acts[idx]
-                )
-                new_logp = dist.log_prob(b_acts[idx]).sum(dim=-1)
-                entropy = dist.entropy().sum(dim=-1).mean()
+                    dist, new_val = self.policy.get_dist_and_value(
+                        b_states[idx], b_goals[idx], b_ctxs[idx], b_prev_acts[idx]
+                    )
+                    new_logp = dist.log_prob(b_acts[idx]).sum(dim=-1)
+                    entropy = dist.entropy().sum(dim=-1).mean()
 
-                ratio = torch.exp(new_logp - b_logp[idx])
-                surr1 = ratio * mb_adv
-                surr2 = (
-                    torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * mb_adv
-                )
-                pg_loss = -torch.min(surr1, surr2).mean()
-                vf_loss = F.mse_loss(new_val, b_ret[idx])
+                    log_ratio = new_logp - b_logp[idx]
+                    ratio = torch.exp(log_ratio)
+                    with torch.no_grad():
+                        approx_kl = float(torch.mean((ratio - 1.0) - log_ratio).item())
 
-                loss = pg_loss + self.cfg.vf_coef * vf_loss - self.cfg.ent_coef * entropy
-                self.optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                gnorm = nn.utils.clip_grad_norm_(self.policy.parameters(), self.cfg.max_grad_norm)
-                grad_norms.append(float(gnorm.item()))
-                self.optimizer.step()
+                    if self.cfg.use_kl_adaptive_lr and self.cfg.target_kl > 0.0:
+                        if approx_kl > 2.0 * self.cfg.target_kl:
+                            self._set_optimizer_lr(self.current_lr / 1.5)
+                        elif approx_kl < 0.5 * self.cfg.target_kl:
+                            self._set_optimizer_lr(self.current_lr * 1.5)
 
-        return float(sum(grad_norms) / max(1, len(grad_norms)))
+                    surr1 = ratio * mb_adv
+                    surr2 = (
+                        torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps)
+                        * mb_adv
+                    )
+                    pg_loss = -torch.min(surr1, surr2).mean()
+                    vf_loss = F.mse_loss(new_val, b_ret[idx])
+
+                    loss = pg_loss + self.cfg.vf_coef * vf_loss - self.cfg.ent_coef * entropy
+                    self.optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    gnorm = nn.utils.clip_grad_norm_(
+                        self.policy.parameters(), self.cfg.max_grad_norm
+                    )
+                    self.optimizer.step()
+
+                    grad_norms.append(float(gnorm.item()))
+                    pg_losses.append(float(pg_loss.detach().item()))
+                    vf_losses.append(float(vf_loss.detach().item()))
+                    kls.append(approx_kl)
+
+        n_mb = max(1, len(grad_norms))
+        return {
+            "grad_norm": float(sum(grad_norms) / n_mb),
+            "pg_loss": float(sum(pg_losses) / n_mb),
+            "vf_loss": float(sum(vf_losses) / n_mb),
+            "approx_kl": float(sum(kls) / n_mb),
+        }
+
+    def save_pt_checkpoint(self, path: str | Path) -> Path:
+        """Save full PPO policy and normalizer state dict to `.pt` format.
+
+        Args:
+            path: Destination `.pt` file path.
+
+        Returns:
+            Resolved saved Path.
+        """
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "policy_state_dict": self.policy.state_dict(),
+                "use_actor_obs_norm": self.policy.use_actor_obs_norm,
+                "current_lr": self.current_lr,
+            },
+            out,
+        )
+        return out
 
     def save_checkpoint(self, out_dir: str | Path) -> Path:
         """Save PPO policy weights in safetensors format.

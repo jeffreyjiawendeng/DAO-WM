@@ -20,7 +20,7 @@ class SequenceReplayBuffer:
         state_dim: int = 29,
         action_dim: int = 8,
         goal_dim: int = 3,
-        context_dim: int = 3,
+        context_dim: int = 2,
         device: torch.device | str = "cpu",
     ) -> None:
         """Allocate persistent ring buffer tensors on the target device.

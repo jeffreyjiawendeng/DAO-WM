@@ -81,6 +81,64 @@ def _load_checkpoint_bundle(
     ckpt_dir: Path,
 ) -> tuple[str, dict[str, Any], Any, DifferentiableWorldModel | None]:
     """Load policy and optional world model on CPU for deterministic offscreen rendering."""
+    pt_cand = ckpt_dir if ckpt_dir.is_file() else (ckpt_dir / "best_det_ckpt.pt")
+    if pt_cand.exists():
+        bundle = torch.load(pt_cand, map_location="cpu", weights_only=True)
+        task_name = str(bundle.get("task", "sphere_hoop"))
+        repo_root = Path(__file__).resolve().parents[1]
+        env_yaml = repo_root / "configs" / "env" / f"{task_name}.yaml"
+        env_meta = dict(yaml.safe_load(env_yaml.read_text(encoding="utf-8")))
+        goal_dim = int(env_meta.get("goal_dim", 3))
+        ctx_dim = int(env_meta.get("context_dim", 2))
+        method = str(bundle.get("method", "daowm"))
+        meta_out: dict[str, Any] = {"task": task_name, "env": env_meta, "algo": method}
+
+        if "actor_ema_state_dict" in bundle:
+            actor_dims = tuple(int(x) for x in bundle.get("actor_dims", (1024, 512, 256)))
+            use_ctx = bool(bundle.get("use_context", True))
+            use_heft = bool(bundle.get("use_heft_history", True))
+            actor = ResidualBallisticActor(
+                state_dim=29,
+                goal_dim=goal_dim,
+                context_dim=ctx_dim,
+                action_dim=8,
+                hidden_dims=actor_dims,
+                use_context=use_ctx,
+                use_heft_history=use_heft,
+            )
+            actor.load_state_dict(bundle["actor_ema_state_dict"])
+            actor.eval()
+
+            wm = DifferentiableWorldModel(
+                state_dim=29,
+                action_dim=8,
+                context_dim=ctx_dim,
+                hidden_dim=1024,
+                num_blocks=3,
+                semi_implicit=bool(bundle.get("semi_implicit", True)),
+                use_grasp_gate=bool(bundle.get("use_grasp_gate", True)),
+                use_context=use_ctx,
+                use_heft_history=use_heft,
+            )
+            if "world_model_state_dict" in bundle:
+                wm.load_state_dict(bundle["world_model_state_dict"])
+            wm.eval()
+            return "dao_wm", meta_out, actor, wm
+
+        ppo_pol = GaussianPPOActorCritic(
+            state_dim=29,
+            goal_dim=goal_dim,
+            context_dim=ctx_dim,
+            action_dim=8,
+            actor_dims=(1024, 512, 256),
+            critic_dims=(1024, 512, 256),
+            use_obs_norm=True,
+        )
+        ppo_pol.load_state_dict(bundle["policy_state_dict"])
+        ppo_pol.use_actor_obs_norm = bool(bundle.get("use_actor_obs_norm", True))
+        ppo_pol.eval()
+        return "ppo", meta_out, ppo_pol, None
+
     with (ckpt_dir / "run_metadata.yaml").open("r", encoding="utf-8") as fh:
         meta = yaml.safe_load(fh)
 
@@ -257,6 +315,7 @@ def render_policy_rollout_mp4(
 
             # 2. Active throw rollout paced to true 1.0x real-time (50 Hz physics -> 60 FPS video).
             last_frame = still_base
+            release_xyz: np.ndarray | None = None
             for step_i in range(env.cfg.episode_steps):
                 with torch.no_grad():
                     if algo_family == "dao_wm":
@@ -265,8 +324,11 @@ def render_policy_rollout_mp4(
                         act = policy.act_deterministic(
                             obs["state"], obs["goal"], obs["context"], obs["prev_action"]
                         )
+                was_released = bool(env.is_released[0].item())
                 obs, _, _, _ = env.step(act)
                 cur_p = obs["state"][0, 16:19].numpy().copy()
+                if not was_released and bool(env.is_released[0].item()):
+                    release_xyz = cur_p.copy()
                 if step_i <= 16 or cur_p[2] >= 0.035:
                     trail_xyz.append(cur_p)
 
@@ -288,6 +350,14 @@ def render_policy_rollout_mp4(
                     )
                     frame = _draw_circle_overlay(
                         frame, trail_px, (20, 215, 145), radius=5, alpha=0.80
+                    )
+
+                if release_xyz is not None:
+                    rel_px = _project_world_to_pixel(
+                        hd_model, hd_data, camera, release_xyz[None, :], width, height
+                    )
+                    frame = _draw_circle_overlay(
+                        frame, rel_px, (255, 196, 37), radius=8, alpha=0.92
                     )
 
                 if include_wrist_pip:
@@ -438,14 +508,19 @@ def render_multitask_filmstrip_figure(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    valid_ckpts = [p for p in ckpt_dirs if p.exists() and (p / "run_metadata.yaml").exists()]
+    valid_ckpts = [
+        p
+        for p in ckpt_dirs
+        if p.exists()
+        and (p.is_file() or (p / "run_metadata.yaml").exists() or (p / "best_det_ckpt.pt").exists())
+    ]
     if not valid_ckpts:
         return []
 
     task_labels = {
-        "sphere_hoop": "Sphere Hoop",
-        "disc_slot": "Aerodynamic Disc",
-        "box_bin": "Compliant Box",
+        "sphere_hoop": "Sphere-Hoop",
+        "disc_slot": "Disc-Slot",
+        "box_bin": "Box-Bin",
     }
     plt.rcParams.update(
         {
@@ -506,10 +581,11 @@ def render_multitask_filmstrip_figure(
                             obs["state"], obs["goal"], obs["context"], obs["prev_action"]
                         )
                     )
-                if rel_step is None and step_i >= 8 and float(act[0, 7]) < 0.0:
-                    rel_step = step_i
+                was_rel = bool(env.is_released[0].item())
                 obs, _, _, _ = env.step(act)
                 cur_p = obs["state"][0, 16:19].numpy().copy()
+                if rel_step is None and not was_rel and bool(env.is_released[0].item()):
+                    rel_step = step_i
                 obj_positions.append(cur_p)
                 if step_i <= 16 or cur_p[2] >= 0.035:
                     trail_xyz.append(cur_p)
@@ -532,6 +608,16 @@ def render_multitask_filmstrip_figure(
                         height,
                     )
                     fr = _draw_circle_overlay(fr, px_tr, (20, 215, 145), radius=4, alpha=0.85)
+                if rel_step is not None and rel_step < len(obj_positions):
+                    px_rel = _project_world_to_pixel(
+                        hd_model,
+                        hd_data,
+                        "third_person",
+                        obj_positions[rel_step][None, :],
+                        width,
+                        height,
+                    )
+                    fr = _draw_circle_overlay(fr, px_rel, (255, 196, 37), radius=7, alpha=0.92)
                 all_frames.append(fr)
 
         pos_arr = np.stack(obj_positions, axis=0)
@@ -590,8 +676,7 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     ckpt = Path(args.checkpoint_dir)
-    with (ckpt / "run_metadata.yaml").open("r", encoding="utf-8") as fh:
-        meta = yaml.safe_load(fh)
+    _, meta, _, _ = _load_checkpoint_bundle(ckpt)
     task_name = str(meta.get("task", "sphere_hoop"))
     render_policy_rollout_mp4(
         ckpt_dir=ckpt,

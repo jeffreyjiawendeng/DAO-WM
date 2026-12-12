@@ -75,33 +75,33 @@
 
       <body name="fr3_link1" pos="0 0 0.333">
         <inertial pos="0.003 0.002 -0.070" mass="2.93" diaginertia="0.018 0.018 0.005"/>
-        <joint name="fr3_joint1" type="hinge" axis="0 0 1" range="-2.8973 2.8973"/>
+        <joint name="fr3_joint1" type="hinge" axis="0 0 1" range="-2.7437 2.7437"/>
         <geom class="fr3_visual" mesh="fr3_link1_m" material="fr3_white"/>
         <geom name="fr3_link1_col" type="capsule" fromto="0 0 -0.17 0 0 0.0" size="0.058"/>
 
         <body name="fr3_link2" pos="0 0 0" quat="0.7071068 -0.7071068 0 0">
           <inertial pos="-0.003 -0.028 0.003" mass="2.93" diaginertia="0.018 0.016 0.006"/>
-          <joint name="fr3_joint2" type="hinge" axis="0 0 1" range="-1.7628 1.7628"/>
+          <joint name="fr3_joint2" type="hinge" axis="0 0 1" range="-1.7837 1.7837"/>
           <geom class="fr3_visual" mesh="fr3_link2_m" material="fr3_white"/>
           <geom name="fr3_link2_col" type="capsule" fromto="0 0 0 0 -0.18 0" size="0.056"/>
 
           <body name="fr3_link3" pos="0 -0.316 0" quat="0.7071068 0.7071068 0 0">
             <inertial pos="0.027 0.039 -0.066" mass="2.24" diaginertia="0.014 0.014 0.005"/>
-            <joint name="fr3_joint3" type="hinge" axis="0 0 1" range="-2.8973 2.8973"/>
+            <joint name="fr3_joint3" type="hinge" axis="0 0 1" range="-2.9007 2.9007"/>
             <geom class="fr3_visual" mesh="fr3_link3_0" material="fr3_white"/>
             <geom class="fr3_visual" mesh="fr3_link3_1" material="fr3_black"/>
             <geom name="fr3_link3_col" type="capsule" fromto="0 0 -0.14 0.0825 0 0" size="0.052"/>
 
             <body name="fr3_link4" pos="0.0825 0 0" quat="0.7071068 0.7071068 0 0">
               <inertial pos="-0.053 0.104 0.027" mass="2.61" diaginertia="0.015 0.013 0.006"/>
-              <joint name="fr3_joint4" type="hinge" axis="0 0 1" range="-3.0718 -0.0698"/>
+              <joint name="fr3_joint4" type="hinge" axis="0 0 1" range="-3.0421 -0.1518"/>
               <geom class="fr3_visual" mesh="fr3_link4_0" material="fr3_white"/>
               <geom class="fr3_visual" mesh="fr3_link4_1" material="fr3_black"/>
               <geom name="fr3_link4_col" type="capsule" fromto="0 0 0 -0.0825 0.18 0" size="0.050"/>
 
               <body name="fr3_link5" pos="-0.0825 0.384 0" quat="0.7071068 -0.7071068 0 0">
                 <inertial pos="-0.001 0.041 -0.110" mass="2.32" diaginertia="0.022 0.020 0.004"/>
-                <joint name="fr3_joint5" type="hinge" axis="0 0 1" range="-2.8973 2.8973"/>
+                <joint name="fr3_joint5" type="hinge" axis="0 0 1" range="-2.8065 2.8065"/>
                 <geom class="fr3_visual" mesh="fr3_link5_0" material="fr3_white"/>
                 <geom class="fr3_visual" mesh="fr3_link5_1" material="fr3_white"/>
                 <geom class="fr3_visual" mesh="fr3_link5_2" material="fr3_black"/>
@@ -109,7 +109,7 @@
 
                 <body name="fr3_link6" pos="0 0 0" quat="0.7071068 0.7071068 0 0">
                   <inertial pos="0.060 -0.014 -0.010" mass="1.81" diaginertia="0.005 0.006 0.004"/>
-                  <joint name="fr3_joint6" type="hinge" axis="0 0 1" range="-0.0175 3.7525"/>
+                  <joint name="fr3_joint6" type="hinge" axis="0 0 1" range="0.5445 4.5169"/>
                   <geom class="fr3_visual" mesh="fr3_link6_0" material="fr3_btn_green"/>
                   <geom class="fr3_visual" mesh="fr3_link6_1" material="fr3_white"/>
                   <geom class="fr3_visual" mesh="fr3_link6_2" material="fr3_white"/>
@@ -122,7 +122,7 @@
 
                   <body name="fr3_link7" pos="0.088 0 0" quat="0.7071068 0.7071068 0 0">
                     <inertial pos="0.010 0.004 0.062" mass="0.73" diaginertia="0.003 0.003 0.002"/>
-                    <joint name="fr3_joint7" type="hinge" axis="0 0 1" range="-2.8973 2.8973"/>
+                    <joint name="fr3_joint7" type="hinge" axis="0 0 1" range="-3.0159 3.0159"/>
                     <geom class="fr3_visual" mesh="fr3_link7_0" material="fr3_black"/>
                     <geom class="fr3_visual" mesh="fr3_link7_1" material="fr3_white"/>
                     <geom class="fr3_visual" mesh="fr3_link7_2" material="fr3_white"/>

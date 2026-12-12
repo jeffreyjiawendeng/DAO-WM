@@ -2,7 +2,7 @@ name: ppo
 
 policy:
   actor_dims: [1024, 512, 256]
-  critic_dims: [512, 256, 128]
+  critic_dims: [1024, 512, 256]
   init_log_std: -0.5
 
 ppo:
@@ -13,7 +13,8 @@ ppo:
   discount_gamma: 0.99
   gae_lambda: 0.95
   vf_coef: 0.5
-  ent_coef: 0.002
+  ent_coef: 0.005
   max_grad_norm: 1.0
   lr: 3.0e-4
+  target_kl: 0.01
   in_target_bonus: 5.0

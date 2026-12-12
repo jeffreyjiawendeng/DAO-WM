@@ -8,7 +8,7 @@ episode_steps: 60
 state_dim: 29
 action_dim: 8
 goal_dim: 3
-context_dim: 3
+context_dim: 2
 residual_scale_rad: 1.25
 
 projectile:

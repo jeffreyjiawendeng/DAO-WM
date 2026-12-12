@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 
 from dao_wm.envs.fr3_kinodynamics import (
+    FR3_DDQ_MAX,
+    FR3_DQ_MAX,
     FR3_Q_MAX,
     FR3_Q_MIN,
     FR3_TAU_MAX,
@@ -14,9 +16,35 @@ from dao_wm.envs.fr3_kinodynamics import (
     normalize_quaternion,
     raw_action_to_targets,
 )
-from dao_wm.envs.mjwarp_env import EnvConfig, MJWarpBallisticEnv
+from dao_wm.envs.mjwarp_env import (
+    EnvConfig,
+    MJWarpBallisticEnv,
+    load_hd_render_model,
+    resolve_asset_path,
+)
 from dao_wm.utils.replay_buffer import SequenceReplayBuffer
 from dao_wm.utils.seeding import seed_everything
+
+
+def test_official_fr3_fci_datasheet_constants_and_mjcf_parity() -> None:
+    """Verify FR3 constants and both collision/HD MJCF files match official FCI datasheet bounds."""
+    assert FR3_Q_MIN == (-2.7437, -1.7837, -2.9007, -3.0421, -2.8065, 0.5445, -3.0159)
+    assert FR3_Q_MAX == (2.7437, 1.7837, 2.9007, -0.1518, 2.8065, 4.5169, 3.0159)
+    assert FR3_DQ_MAX == (2.62, 2.62, 2.62, 2.62, 5.26, 4.18, 5.26)
+    assert FR3_DDQ_MAX == (15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0)
+    assert FR3_TAU_MAX == (87.0, 87.0, 87.0, 87.0, 12.0, 12.0, 12.0)
+
+    xml_path = resolve_asset_path("assets/franka_fr3/scene_sphere_hoop.xml")
+    env = MJWarpBallisticEnv(EnvConfig(num_envs=2, device="cpu", seed=11))
+    hd_model = load_hd_render_model(xml_path)
+    for model in (env.mj_model, hd_model):
+        for j in range(7):
+            j_low, j_high = model.jnt_range[j]
+            assert abs(float(j_low) - FR3_Q_MIN[j]) < 1e-5
+            assert abs(float(j_high) - FR3_Q_MAX[j]) < 1e-5
+            c_low, c_high = model.actuator_ctrlrange[j]
+            assert abs(float(c_low) + FR3_TAU_MAX[j]) < 1e-5
+            assert abs(float(c_high) - FR3_TAU_MAX[j]) < 1e-5
 
 
 def test_fr3_action_and_torque_bounds() -> None:
@@ -77,7 +105,7 @@ def test_replay_buffer_episode_boundary_masking() -> None:
         ns = torch.full((4, 29), float(t + 1))
         done = torch.tensor([t == 9, t == 9, False, False])
         g = torch.zeros((4, 3))
-        c = torch.zeros((4, 3))
+        c = torch.zeros((4, 2))
         buf.add(s, a, r, ns, done, g, c)
 
     batch = buf.sample_sequences(batch_size=32, seq_len=8)
@@ -98,7 +126,7 @@ def test_fr3_ballistic_swing_and_release_physics() -> None:
             act[:, 3] = -0.6
             act[:, 5] = -0.8
             act[:, 7] = -1.0
-        elif t < 13:
+        elif t < 14:
             act[:, 1] = 0.9
             act[:, 3] = 1.0
             act[:, 5] = 1.0
@@ -109,7 +137,7 @@ def test_fr3_ballistic_swing_and_release_physics() -> None:
             act[:, 5] = 1.0
             act[:, 7] = 1.0
         obs, _, _, info = env.step(act)
-        if t == 12:
+        if t == 13:
             assert torch.all(obs["state"][:, 18] > 0.40), "Sphere dropped prior to release."
 
     assert torch.all(info["release_speed_ms"] > 3.0)

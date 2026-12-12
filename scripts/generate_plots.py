@@ -21,6 +21,7 @@ from dao_wm.envs.fr3_kinodynamics import CONTROL_DT_SEC, FR3_DQ_MAX, FR3_TAU_MAX
 # Colorblind-safe Okabe-Ito + Tableau publication palette.
 PALETTE: dict[str, str] = {
     "dao_wm": "#009E73",
+    "muon_unscaled": "#66A61E",
     "ppo": "#D55E00",
     "dynamic_vla": "#0072B2",
     "no_context": "#CC79A7",
@@ -36,13 +37,14 @@ PALETTE: dict[str, str] = {
 
 DISPLAY_NAMES: dict[str, str] = {
     "dao_wm": "DAO-WM (Ours)",
+    "muon_unscaled": "w/o Muon RMS scale",
     "ppo": "Model-Free PPO",
-    "dynamic_vla": "DynamicVLA",
+    "dynamic_vla": "AC-BC",
     "no_muon": "w/o Muon (AdamW)",
-    "no_context": "w/o Context Vector",
-    "no_heft": "w/o Heft History",
-    "no_clip": "w/o Cotangent Clip",
-    "no_semi_implicit": "w/o Semi-Implicit",
+    "no_context": r"w/o context ($\xi=0$)",
+    "no_heft": r"w/o mass context ($\tilde{m}=0$)",
+    "no_clip": "w/o cotangent clip",
+    "no_semi_implicit": "w/o structured integration",
     "horizon_8": "Horizon $H=8$",
     "horizon_16": "Horizon $H=16$",
     "horizon_32": "Horizon $H=32$",
@@ -50,9 +52,9 @@ DISPLAY_NAMES: dict[str, str] = {
 }
 
 TASK_TITLES: dict[str, str] = {
-    "sphere_hoop": "Sphere Hoop Tossing",
-    "disc_slot": "Aerodynamic Disc Slot",
-    "box_bin": "Compliant Box Bin",
+    "sphere_hoop": "Sphere-Hoop",
+    "disc_slot": "Disc-Slot",
+    "box_bin": "Box-Bin",
 }
 
 
@@ -206,7 +208,16 @@ def _plot_fig1_rollout_overlay(
             linewidth=lw_main,
             label=r"Imagined Rollout $f_\omega$",
         )
+        # Measure gripper release step from post-whip transition into ballistic free-fall.
         rel_idx = min(14, end_t - 1)
+        if end_t >= 8:
+            az = np.diff(pos_true[:end_t, 2], n=2) / (CONTROL_DT_SEC**2)
+            whip_end = min(len(az), 28)
+            whip_peak = int(np.argmax(az[2:whip_end])) + 2 if whip_end > 2 else 0
+            if whip_end > 2 and float(az[whip_peak]) > 2.0:
+                ff_candidates = np.where((np.arange(len(az)) > whip_peak) & (az < -6.5))[0]
+                rel_idx = int(ff_candidates[0]) + 1 if len(ff_candidates) > 0 else whip_peak + 2
+                rel_idx = min(rel_idx, end_t - 1)
         ax.scatter(
             [pos_true[rel_idx, 0]],
             [pos_true[rel_idx, 1]],
@@ -514,7 +525,7 @@ def _plot_fig4_ood_violin(
             "mass_plus_30": "+30% Mass",
             "mass_minus_30": "-30% Mass",
             "drag_plus_30": "+30% Drag",
-            "ood_combined": "Combined OOD",
+            "ood_combined": "Combined",
         }
         cond_order = [c for c in cond_labels if c in set(sub_df["condition"])]
         if not cond_order:
@@ -560,7 +571,7 @@ def _plot_fig4_ood_violin(
     else:
         ax.add_patch(Rectangle((0.1, 0.1), 0.8, 0.8, fill=False))
 
-    ax.set_xlabel("Physical Perturbation Regime")
+    ax.set_xlabel("Physical Stress Regime")
     ax.set_ylabel("Landing Error (cm)")
     sns.despine(ax=ax)
     fig.tight_layout()
@@ -603,22 +614,22 @@ def _plot_fig5_kinodynamic_portrait(
             t_full,
             dq_ratio,
             color="#0072B2",
-            label=r"$\max_j |\dot{q}_j|/\dot{q}_{\max,j}$",
+            label=r"$\max_j |\dot{q}_j|/\dot{q}_{\mathrm{max},j}$",
         )
         ax_top.plot(
             t_full,
             tau_ratio,
             color="#009E73",
-            label=r"$\max_j |\tau_j|/\tau_{\max,j}$",
+            label=r"$\max_j |\tau_j|/\tau_{\mathrm{max},j}$",
         )
         ax_top.axhline(
             1.0,
             color="#D55E00",
             linestyle="--",
             linewidth=1.4 if is_wide else 1.0,
-            label="FR3 Limit",
+            label="FER Limit",
         )
-        ax_top.set_ylim(0.0, 1.24)
+        ax_top.set_ylim(0.0, max(1.36, float(np.max(dq_ratio)) + 0.06))
         ax_top.set_xlim(0.0, t_full[-1])
         ax_top.set_ylabel("Limit Ratio")
         ax_top.set_xlabel("Episode Time (s)")
@@ -648,7 +659,7 @@ def _plot_fig5_kinodynamic_portrait(
         ax_top.axhline(1.0, color="#D55E00", linestyle="--")
 
     ax_bot.set_xlabel("Swing Window Time (s)")
-    ax_bot.set_ylabel("FR3 Joint")
+    ax_bot.set_ylabel("Joint Index")
     fig.tight_layout()
     _save_figure(fig, out_dir, "fig5_kinodynamic_phase_portrait", exts)
 
@@ -708,14 +719,18 @@ def _plot_fig6_ablation_pareto(
                 )
                 .iterrows()
             }
-            ordered = [a for a in overall_order if a in agg_map]
-            means = np.array([agg_map[a][0] for a in ordered], dtype=np.float64)
-            stds = np.array([agg_map[a][1] for a in ordered], dtype=np.float64)
+            ordered = list(overall_order)
+            means = np.array(
+                [agg_map[a][0] if a in agg_map else 0.0 for a in ordered], dtype=np.float64
+            )
+            stds = np.array(
+                [agg_map[a][1] if a in agg_map else 0.0 for a in ordered], dtype=np.float64
+            )
             low_err = np.minimum(means, stds)
             high_err = np.minimum(np.maximum(0.0, 100.0 - means), stds)
 
             ablation_names = dict(DISPLAY_NAMES)
-            ablation_names["dao_wm"] = "DAO-WM (Ours, w/ Muon)"
+            ablation_names["dao_wm"] = "DAO-WM (Ours)"
             labels = [ablation_names.get(str(a), str(a)) for a in ordered]
             colors = [PALETTE.get(str(a), "#666666") for a in ordered]
             edge_colors = ["#004D38" if str(a) == "dao_wm" else "none" for a in ordered]
@@ -739,6 +754,18 @@ def _plot_fig6_ablation_pareto(
                 bar_p.set_edgecolor(ec)
                 bar_p.set_linewidth(ew)
             for yp, a_key, m_val, h_val in zip(y_pos, ordered, means, high_err, strict=True):
+                if a_key not in agg_map:
+                    ax.text(
+                        1.8,
+                        yp,
+                        "(same as Ours above)",
+                        va="center",
+                        ha="left",
+                        fontsize=10.0 if is_wide else 5.8,
+                        style="italic",
+                        color="#666666",
+                    )
+                    continue
                 x_txt = float(m_val + h_val) + 1.8
                 ax.text(
                     x_txt,

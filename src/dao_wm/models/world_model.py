@@ -119,11 +119,12 @@ class DifferentiableWorldModel(nn.Module):
         self,
         state_dim: int = 29,
         action_dim: int = 8,
-        context_dim: int = 3,
+        context_dim: int = 2,
         hidden_dim: int = 1024,
         num_blocks: int = 3,
         control_dt: float = CONTROL_DT_SEC,
         semi_implicit: bool = True,
+        use_grasp_gate: bool = True,
         use_context: bool = True,
         use_heft_history: bool = True,
     ) -> None:
@@ -132,14 +133,16 @@ class DifferentiableWorldModel(nn.Module):
         Args:
             state_dim: Physical state vector dimension (default 29).
             action_dim: Normalized control action dimension (default 8).
-            context_dim: Physical context latent dimension (default 3 or 8).
+            context_dim: Active physical context vector dimension (default 2).
             hidden_dim: Width of each residual MLP block (default 1024).
             num_blocks: Number of stacked Linear-LayerNorm-SiLU residual blocks (default 3).
             control_dt: Control integration step size in seconds (default 0.02 s).
             semi_implicit: If True, integrate predicted velocities into positions;
                 if False, predict next state directly without Euler integration.
+            use_grasp_gate: If True, blend coupled trunk and action-invariant flight head via
+                smooth grasp gate gamma_t; if False, fix gamma_t = 1 everywhere.
             use_context: If False, mask context inputs to zero for context-ablation runs.
-            use_heft_history: If False, mask mass context channel to zero for heft-ablation runs.
+            use_heft_history: If False, mask mass context channel to zero for mass-ablation runs.
         """
         super().__init__()
         self.state_dim = int(state_dim)
@@ -148,6 +151,7 @@ class DifferentiableWorldModel(nn.Module):
         self.hidden_dim = int(hidden_dim)
         self.control_dt = float(control_dt)
         self.semi_implicit = bool(semi_implicit)
+        self.use_grasp_gate = bool(use_grasp_gate)
         self.use_context = bool(use_context)
         self.use_heft_history = bool(use_heft_history)
 
@@ -238,15 +242,20 @@ class DifferentiableWorldModel(nn.Module):
         next_g_vel = (next_g_pos - g_pos) / dt + 0.1 * g_vel + 0.1 * delta[..., 15:16]
 
         # Smooth contact-coupling gate: ~1 while grasped inside arm reach, -> 0 in free flight.
-        shoulder_pos = get_cached_constant(
-            "fr3_shoulder_pos", (0.0, 0.0, 0.333), state.device, state.dtype
-        )
-        d_shoulder = torch.sqrt(torch.sum((p_obj - shoulder_pos) ** 2, dim=-1, keepdim=True) + 1e-6)
-        grasp_gate = (
-            torch.sigmoid(280.0 * (0.0745 - g_pos))
-            * torch.sigmoid(3.5 * (0.25 - action[..., 7:8]))
-            * torch.sigmoid(15.0 * (0.94 - d_shoulder))
-        )
+        if self.use_grasp_gate:
+            shoulder_pos = get_cached_constant(
+                "fr3_shoulder_pos", (0.0, 0.0, 0.333), state.device, state.dtype
+            )
+            d_shoulder = torch.sqrt(
+                torch.sum((p_obj - shoulder_pos) ** 2, dim=-1, keepdim=True) + 1e-6
+            )
+            grasp_gate = (
+                torch.sigmoid(280.0 * (0.0745 - g_pos))
+                * torch.sigmoid(3.5 * (0.25 - action[..., 7:8]))
+                * torch.sigmoid(15.0 * (0.94 - d_shoulder))
+            )
+        else:
+            grasp_gate = torch.ones_like(g_pos)
 
         flight_inp = torch.cat([r_obj, v_obj * 0.20, ang_vel_obj * 0.05, ctx], dim=-1)
         flight_delta = self.flight_net(flight_inp)
@@ -276,6 +285,44 @@ class DifferentiableWorldModel(nn.Module):
             ],
             dim=-1,
         )
+
+    def step_free_flight_object(
+        self,
+        p_obj: Tensor,
+        r_obj: Tensor,
+        v_obj: Tensor,
+        ang_vel_obj: Tensor,
+        context: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Advance projectile 6-DoF state by 1 step using the action-invariant flight head h_omega.
+
+        Evaluates `h_omega(r_obj, 0.2 * v_obj, 0.05 * ang_vel_obj, xi)` with `gamma_t = 0`
+        and smooth floor-impact velocity damping.
+
+        Args:
+            p_obj: Projectile 3D position in meters, shape (..., 3).
+            r_obj: Projectile unit quaternion (w, x, y, z), shape (..., 4).
+            v_obj: Projectile 3D linear velocity in m/s, shape (..., 3).
+            ang_vel_obj: Projectile 3D angular velocity in rad/s, shape (..., 3).
+            context: Physical context vector xi, shape (..., D_ctx).
+
+        Returns:
+            Tuple of `(next_p_obj, next_r_obj, next_v_obj, next_ang_vel_obj)` in SI units.
+        """
+        ctx = apply_context_ablation_mask(
+            context, use_context=self.use_context, use_heft_history=self.use_heft_history
+        )
+        above_floor = torch.sigmoid(35.0 * (p_obj[..., 2:3] - 0.04))
+        flight_inp = torch.cat([r_obj, v_obj * 0.20, ang_vel_obj * 0.05, ctx], dim=-1)
+        flight_delta = self.flight_net(flight_inp)
+
+        next_v_obj = above_floor * (v_obj + flight_delta[..., 0:3])
+        next_ang_vel_obj = above_floor * (ang_vel_obj + flight_delta[..., 3:6])
+        next_p_obj = p_obj + self.control_dt * next_v_obj
+        next_r_obj = smooth_normalize_quaternion(
+            integrate_quaternion_rate(r_obj, next_ang_vel_obj, self.control_dt)
+        )
+        return next_p_obj, next_r_obj, next_v_obj, next_ang_vel_obj
 
     def rollout_open_loop(
         self,

@@ -228,6 +228,10 @@ __marimo__/
 outputs/
 raw_data/
 checkpoints/
+runs/
+results/
+datasets/
+final output/
 wandb/
 media/
 figures/

@@ -25,7 +25,7 @@ def test_disc_slot_and_box_bin_scenes_step_and_heft_history() -> None:
         obs = env.reset()
         assert obs["state"].shape == (4, 29)
         assert obs["goal"].shape == (4, 6)
-        assert obs["context"].shape == (4, 8)
+        assert obs["context"].shape == (4, 2)
 
         act = torch.zeros((4, 8))
         act[:, 1] = 0.4

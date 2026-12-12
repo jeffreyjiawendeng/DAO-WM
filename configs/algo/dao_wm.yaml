@@ -5,7 +5,8 @@ world_model:
   hidden_dim: 1024
   num_blocks: 3
   semi_implicit: true
-  rollout_loss_steps: 10
+  use_grasp_gate: true
+  rollout_loss_steps: 8
   decay_lambda: 0.95
   vel_loss_weight: 2.0
   batches_per_iter: 6
@@ -14,8 +15,9 @@ world_model:
 policy:
   actor_dims: [1024, 512, 256]
   critic_dims: [512, 256, 128]
-  ema_tau: 0.975
+  ema_tau: 0.995
   imagination_horizon: 32
+  continuation_mode: learned_free_flight
   imagination_batch_size: 2048
   crossing_softmax_beta: 45.0
   huber_delta: 0.05

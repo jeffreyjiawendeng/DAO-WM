@@ -9,7 +9,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from dao_wm.envs.fr3_kinodynamics import FR3_DQ_MAX, apply_context_ablation_mask
+from dao_wm.envs.fr3_kinodynamics import (
+    FR3_DQ_MAX,
+    apply_context_ablation_mask,
+    get_cached_constant,
+)
 from dao_wm.models.actor_critic import ImaginedValueCritic, ResidualBallisticActor
 from dao_wm.models.world_model import (
     DifferentiableWorldModel,
@@ -114,13 +118,15 @@ def with_cotangent_clip(
 
 @dataclass
 class BPTTConfig:
-    """Hyperparameters governing imagined rollouts, smooth crossing loss, and TD(lambda)."""
+    """Hyperparameters governing imagined rollouts, flight continuation, and TD(lambda)."""
 
     horizon: int = 32
-    crossing_softmax_beta: float = 25.0
+    continuation_mode: str = "learned_free_flight"
+    total_episode_steps: int = 60
+    crossing_softmax_beta: float = 45.0
     huber_delta: float = 0.05
-    vel_limit_margin: float = 0.95
-    vel_reg_weight: float = 0.02
+    vel_limit_margin: float = 0.92
+    vel_reg_weight: float = 0.15
     action_smooth_weight: float = 0.005
     orientation_loss_weight: float = 0.0
     discount_gamma: float = 0.99
@@ -235,53 +241,132 @@ def compute_imagined_bptt_losses(
         (1.0 - is_horiz_plane) if goal.shape[-1] >= 6 else torch.zeros_like(is_horiz_plane)
     )
 
-    # Differentiable post-horizon ballistic flight continuation (28 steps = 0.56 s at 50 Hz)
-    # matching simulator dissipative drag, aerodynamic disc lift, and payload coupling.
-    p_bal = obj_pos[:, -1]
-    v_bal = obj_vel[:, -1]
-    q_bal = obj_quat[:, -1]
-    w_bal = obj_ang_vel[:, -1]
-    ctx_eff = apply_context_ablation_mask(
-        context,
-        use_context=world_model.use_context,
-        use_heft_history=getattr(world_model, "use_heft_history", True),
-    )
-    mass_rel = ctx_eff[:, 0:1] if ctx_eff.shape[-1] >= 1 else torch.zeros_like(v_bal[:, :1])
-    drag_rel = (
-        torch.clamp(ctx_eff[:, 2:3], -0.45, 1.0)
-        if ctx_eff.shape[-1] >= 3
-        else torch.zeros_like(v_bal[:, :1])
-    )
-    bal_drag_c = 0.0110 + (0.0025 / 0.15) * torch.clamp(1.0 + 2.0 * drag_rel, min=0.0)
-    bal_lift_c = (0.088 / 0.17) * torch.clamp(1.0 + 0.5 * drag_rel, min=0.5) * is_disc_flight
-    bal_gz = -9.81 * (1.0 + 0.45 * mass_rel)
-    grav_vec = torch.cat([torch.zeros_like(v_bal[:, :2]), bal_gz], dim=-1)
+    if cfg.continuation_mode not in ("learned_free_flight", "analytic_ode", "none"):
+        raise ValueError(
+            f"Unsupported continuation_mode {cfg.continuation_mode!r}; expected one of "
+            "('learned_free_flight', 'analytic_ode', 'none')."
+        )
 
-    bal_pos_seq: list[Tensor] = []
-    bal_vel_seq: list[Tensor] = []
-    bal_quat_seq: list[Tensor] = []
-    for _ in range(28):
-        above_floor = torch.sigmoid(35.0 * (p_bal[:, 2:3] - 0.04))
-        spd = torch.sqrt(torch.sum(v_bal * v_bal, dim=-1, keepdim=True) + 1e-6)
-        v_h_sq = torch.clamp(v_bal[:, 0:1] ** 2 + v_bal[:, 1:2] ** 2, max=25.0)
-        nz_b = torch.abs(1.0 - 2.0 * (q_bal[:, 1:2] ** 2 + q_bal[:, 2:3] ** 2))
-        a_lift = torch.cat([torch.zeros_like(v_bal[:, :2]), bal_lift_c * nz_b * v_h_sq], dim=-1)
-        v_next = v_bal + 0.02 * (grav_vec + a_lift - bal_drag_c * spd * v_bal)
-        v_bal = above_floor * v_next
-        p_bal = p_bal + 0.02 * v_bal
-        w_xy_damped = w_bal[:, :2] * 0.88
-        w_bal = above_floor * torch.cat([w_xy_damped, w_bal[:, 2:3]], dim=-1)
-        q_bal = smooth_normalize_quaternion(integrate_quaternion_rate(q_bal, w_bal, 0.02))
-        bal_pos_seq.append(p_bal)
-        bal_vel_seq.append(v_bal)
-        bal_quat_seq.append(q_bal)
+    cont_steps = (
+        0
+        if cfg.continuation_mode == "none"
+        else max(0, int(cfg.total_episode_steps) - int(cfg.horizon))
+    )
 
-    full_pos = torch.cat([obj_pos, torch.stack(bal_pos_seq, dim=1)], dim=1)
-    full_vel = torch.cat([obj_vel, torch.stack(bal_vel_seq, dim=1)], dim=1)
-    full_quat = torch.cat([obj_quat, torch.stack(bal_quat_seq, dim=1)], dim=1)
+    if cont_steps == 0:
+        full_pos = obj_pos
+        full_vel = obj_vel
+        full_quat = obj_quat
+        full_ang_vel = obj_ang_vel
+    elif cfg.continuation_mode == "learned_free_flight":
+        bal_pos_seq: list[Tensor] = []
+        bal_vel_seq: list[Tensor] = []
+        bal_quat_seq: list[Tensor] = []
+        bal_ang_seq: list[Tensor] = []
+        if world_model.semi_implicit and world_model.use_grasp_gate:
+            p_bal = obj_pos[:, -1]
+            q_bal = obj_quat[:, -1]
+            v_bal = obj_vel[:, -1]
+            w_bal = obj_ang_vel[:, -1]
+            for _ in range(cont_steps):
+                p_bal, q_bal, v_bal, w_bal = world_model.step_free_flight_object(
+                    p_bal, q_bal, v_bal, w_bal, context
+                )
+                bal_pos_seq.append(p_bal)
+                bal_vel_seq.append(v_bal)
+                bal_quat_seq.append(q_bal)
+                bal_ang_seq.append(w_bal)
+        else:
+            s_bal = pred_states[:, -1]
+            hold_act = pred_acts[:, -1].detach()
+            for _ in range(cont_steps):
+                above_floor = torch.sigmoid(35.0 * (s_bal[:, 18:19] - 0.04))
+                s_next = world_model(s_bal, hold_act, context)
+                v_next = above_floor * s_next[:, 23:26]
+                w_next = above_floor * s_next[:, 26:29]
+                p_next = s_bal[:, 16:19] + above_floor * (s_next[:, 16:19] - s_bal[:, 16:19])
+                s_bal = torch.cat(
+                    [s_next[:, :16], p_next, s_next[:, 19:23], v_next, w_next], dim=-1
+                )
+                bal_pos_seq.append(p_next)
+                bal_vel_seq.append(v_next)
+                bal_quat_seq.append(s_next[:, 19:23])
+                bal_ang_seq.append(w_next)
+
+        full_pos = torch.cat([obj_pos, torch.stack(bal_pos_seq, dim=1)], dim=1)
+        full_vel = torch.cat([obj_vel, torch.stack(bal_vel_seq, dim=1)], dim=1)
+        full_quat = torch.cat([obj_quat, torch.stack(bal_quat_seq, dim=1)], dim=1)
+        full_ang_vel = torch.cat([obj_ang_vel, torch.stack(bal_ang_seq, dim=1)], dim=1)
+    else:
+        # Analytic Equivalence-Principle ballistic ODE (0 free-fall offset, 1/(1+m_tilde) aero).
+        p_bal = obj_pos[:, -1]
+        v_bal = obj_vel[:, -1]
+        q_bal = obj_quat[:, -1]
+        w_bal = obj_ang_vel[:, -1]
+        ctx_eff = apply_context_ablation_mask(
+            context,
+            use_context=world_model.use_context,
+            use_heft_history=getattr(world_model, "use_heft_history", True),
+        )
+        mass_rel = ctx_eff[:, 0:1] if ctx_eff.shape[-1] >= 1 else torch.zeros_like(v_bal[:, :1])
+        if ctx_eff.shape[-1] == 2:
+            drag_rel = ctx_eff[:, 1:2]
+        elif ctx_eff.shape[-1] >= 3:
+            drag_rel = ctx_eff[:, 2:3]
+        else:
+            drag_rel = torch.zeros_like(v_bal[:, :1])
+
+        inv_mass_ratio = 1.0 / torch.clamp(1.0 + mass_rel, min=0.25)
+        drag_factor = torch.clamp(1.0 + drag_rel, min=0.0, max=3.0)
+        has_plane_goal = 1.0 if goal.shape[-1] >= 6 else 0.0
+        nom_m0 = (1.0 - has_plane_goal) * 0.15 + has_plane_goal * (
+            0.17 * is_disc_flight + 0.25 * is_horiz_plane
+        )
+        bal_drag_c = (0.0041 / nom_m0) * drag_factor * inv_mass_ratio
+        bal_lift_c = (0.088 / 0.17) * drag_factor * inv_mass_ratio * is_disc_flight
+        grav_vec = torch.cat(
+            [torch.zeros_like(v_bal[:, :2]), torch.full_like(v_bal[:, 2:3], -9.81)], dim=-1
+        )
+
+        bal_pos_seq = []
+        bal_vel_seq = []
+        bal_quat_seq = []
+        bal_ang_seq = []
+        for _ in range(cont_steps):
+            above_floor = torch.sigmoid(35.0 * (p_bal[:, 2:3] - 0.04))
+            spd_sq = torch.sum(v_bal * v_bal, dim=-1, keepdim=True) + 1e-6
+            spd = torch.sqrt(spd_sq)
+            v_h_raw = v_bal[:, 0:1] ** 2 + v_bal[:, 1:2] ** 2
+            v_h_sq = torch.clamp(v_h_raw, max=25.0)
+            nz_b = torch.abs(1.0 - 2.0 * (q_bal[:, 1:2] ** 2 + q_bal[:, 2:3] ** 2))
+            lift_scale = bal_lift_c * nz_b * (v_h_sq / spd_sq)
+            a_lift = lift_scale * torch.cat(
+                [
+                    -v_bal[:, 0:1] * v_bal[:, 2:3],
+                    -v_bal[:, 1:2] * v_bal[:, 2:3],
+                    v_h_raw,
+                ],
+                dim=-1,
+            )
+            v_next = v_bal + 0.02 * (grav_vec + a_lift - bal_drag_c * spd * v_bal)
+            v_bal = above_floor * v_next
+            p_bal = p_bal + 0.02 * v_bal
+            w_xy_damped = w_bal[:, :2] * 0.88
+            w_bal = above_floor * torch.cat([w_xy_damped, w_bal[:, 2:3]], dim=-1)
+            q_bal = smooth_normalize_quaternion(integrate_quaternion_rate(q_bal, w_bal, 0.02))
+            bal_pos_seq.append(p_bal)
+            bal_vel_seq.append(v_bal)
+            bal_quat_seq.append(q_bal)
+            bal_ang_seq.append(w_bal)
+
+        full_pos = torch.cat([obj_pos, torch.stack(bal_pos_seq, dim=1)], dim=1)
+        full_vel = torch.cat([obj_vel, torch.stack(bal_vel_seq, dim=1)], dim=1)
+        full_quat = torch.cat([obj_quat, torch.stack(bal_quat_seq, dim=1)], dim=1)
+        full_ang_vel = torch.cat([obj_ang_vel, torch.stack(bal_ang_seq, dim=1)], dim=1)
 
     # Gate crossing attention strictly onto post-release aerial flight toward target radius.
-    post_idx = min(13, max(1, cfg.horizon // 2))
+    total_traj_len = full_pos.shape[1]
+    post_idx = min(13, max(1, min(cfg.horizon, total_traj_len) // 2))
     aerial_pos = full_pos[:, post_idx:, :]
     aerial_vel = full_vel[:, post_idx:, :]
 
@@ -351,7 +436,7 @@ def compute_imagined_bptt_losses(
     cross_dist_det = torch.linalg.vector_norm(soft_crossing_pos.detach() - aim_xyz, dim=-1)
     near_target_gate = torch.sigmoid(4.0 * (0.65 - cross_dist_det))
     tumble_bounded = torch.tanh(
-        0.05 * torch.mean(torch.sum(obj_ang_vel[:, post_idx:, :2] ** 2, dim=-1), dim=1)
+        0.05 * torch.mean(torch.sum(full_ang_vel[:, post_idx:, :2] ** 2, dim=-1), dim=1)
     )
     orient_loss_per_sample = (
         cfg.orientation_loss_weight
@@ -359,13 +444,7 @@ def compute_imagined_bptt_losses(
         * (0.80 * torch.sum(attn_weights * orient_step_err, dim=1) + 0.20 * tumble_bounded)
     )
 
-    dq_max = torch.cat(
-        [
-            torch.full_like(arm_dq[..., :4], FR3_DQ_MAX[0]),
-            torch.full_like(arm_dq[..., 4:7], FR3_DQ_MAX[4]),
-        ],
-        dim=-1,
-    )
+    dq_max = get_cached_constant("fr3_dq_max", FR3_DQ_MAX, arm_dq.device, arm_dq.dtype)
     vel_excess = torch.relu(torch.abs(arm_dq) - cfg.vel_limit_margin * dq_max)
     vel_reg_step = cfg.vel_reg_weight * torch.sum(vel_excess * vel_excess, dim=-1)
     smooth_reg_step = cfg.action_smooth_weight * torch.sum(pred_diffs * pred_diffs, dim=-1)

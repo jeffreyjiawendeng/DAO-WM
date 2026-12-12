@@ -14,6 +14,7 @@ from torch import Tensor
 
 from dao_wm.envs.fr3_kinodynamics import (
     CONTROL_DT_SEC,
+    FR3_DQ_MAX,
     FR3_KD,
     FR3_KP,
     FR3_Q_HOME,
@@ -47,7 +48,7 @@ class EnvConfig:
     substeps: int = PHYSICS_SUBSTEPS
     episode_steps: int = 60
     goal_dim: int = 3
-    context_dim: int = 3
+    context_dim: int = 2
     residual_scale_rad: float = 1.25
     nominal_mass_kg: float = 0.15
     mass_range_kg: tuple[float, float] = (0.10, 0.20)
@@ -113,7 +114,7 @@ def env_config_from_dict(
         substeps=int(_get(env_cfg, "substeps", PHYSICS_SUBSTEPS)),
         episode_steps=int(_get(env_cfg, "episode_steps", 60)),
         goal_dim=int(_get(env_cfg, "goal_dim", 3)),
-        context_dim=int(_get(env_cfg, "context_dim", 3)),
+        context_dim=int(_get(env_cfg, "context_dim", 2)),
         residual_scale_rad=float(_get(env_cfg, "residual_scale_rad", 1.25)),
         nominal_mass_kg=float(_get(proj, "nominal_mass_kg", 0.15)),
         mass_range_kg=(mass_rng[0], mass_rng[1]),
@@ -218,6 +219,9 @@ class MJWarpBallisticEnv:
 
         self.mj_model = mujoco.MjModel.from_xml_path(str(xml_path))
         self.mj_model.opt.timestep = cfg.control_dt / float(cfg.substeps)
+        # Disable unscaled MJCF passive drag so explicit C_d and (m_0 / m) wrenches govern flight.
+        self.mj_model.opt.density = 0.0
+        self.mj_model.opt.viscosity = 0.0
         self._hd_render_model: mujoco.MjModel | None = None
 
         self._resolve_model_indices()
@@ -315,6 +319,8 @@ class MJWarpBallisticEnv:
         self.pitch_err_deg = torch.zeros(n, device=dev, dtype=torch.float32)
         self.release_speed_ms = torch.zeros(n, device=dev, dtype=torch.float32)
         self.peak_torque_ratio = torch.zeros(n, device=dev, dtype=torch.float32)
+        self.peak_qdot_ratio = torch.zeros(n, device=dev, dtype=torch.float32)
+        self.release_step = torch.full((n,), -1, device=dev, dtype=torch.int32)
         self.prev_obj_pos = torch.zeros((n, 3), device=dev, dtype=torch.float32)
         self.prev_action = torch.zeros((n, self.ACTION_DIM), device=dev, dtype=torch.float32)
 
@@ -325,6 +331,7 @@ class MJWarpBallisticEnv:
         self.kp_tensor = torch.tensor(FR3_KP, device=dev, dtype=torch.float32)
         self.kd_tensor = torch.tensor(FR3_KD, device=dev, dtype=torch.float32)
         self.tau_max_tensor = torch.tensor(FR3_TAU_MAX, device=dev, dtype=torch.float32)
+        self.dq_max_tensor = torch.tensor(FR3_DQ_MAX, device=dev, dtype=torch.float32)
 
     def _init_sim_backend(self) -> None:
         """Initialize either GPU mujoco_warp arrays or CPU MjData instances."""
@@ -341,19 +348,64 @@ class MJWarpBallisticEnv:
             self.mjw_data = None
             self.cpu_datas = [mujoco.MjData(self.mj_model) for _ in range(self.num_envs)]
 
-    def _sample_episode_parameters(self, env_ids: Tensor) -> None:
+    @staticmethod
+    def _stateless_episode_uniforms(episode_seeds: Tensor, num_channels: int = 13) -> Tensor:
+        """Generate stateless deterministic U[0, 1) draws per integer episode seed via SplitMix64.
+
+        Args:
+            episode_seeds: 1D integer seed tensor, shape (M,).
+            num_channels: Number of independent uniform random numbers per episode.
+
+        Returns:
+            Float32 CPU tensor of uniform random draws in [0, 1), shape (M, num_channels).
+        """
+        seeds_u64 = np.asarray(episode_seeds.detach().cpu().numpy(), dtype=np.uint64)[:, None]
+        chan_u64 = np.arange(1, num_channels + 1, dtype=np.uint64)[None, :]
+        z = seeds_u64 + np.uint64(0x9E3779B97F4A7C15) * chan_u64
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        z = z ^ (z >> np.uint64(31))
+        u = ((z >> np.uint64(40)).astype(np.float64) / float(1 << 24)).astype(np.float32)
+        return torch.from_numpy(u)
+
+    def _sample_episode_parameters(
+        self,
+        env_ids: Tensor,
+        episode_seeds: Tensor | None = None,
+        deterministic_eval: bool = False,
+    ) -> Tensor:
         """Sample target coordinates, projectile mass/drag, and release jitter for worlds.
 
         Args:
             env_ids: 1D int64 tensor of world indices to randomize, shape (M,).
+            episode_seeds: Optional 1D int64 episode IDs (e.g. 10000..10255 or 20000..20999)
+                for batch-size-invariant deterministic evaluation.
+            deterministic_eval: If True, force release-delay jitter to 0 substeps.
+
+        Returns:
+            Joint initialization noise tensor on CPU in radians, shape (M, 7).
         """
         m = int(env_ids.numel())
         if m == 0:
-            return
+            return torch.zeros((0, 7), dtype=torch.float32)
 
-        u_rho = torch.rand(m, generator=self.rng_cpu)
-        u_az = torch.rand(m, generator=self.rng_cpu)
-        u_z = torch.rand(m, generator=self.rng_cpu)
+        if episode_seeds is not None:
+            u_all = self._stateless_episode_uniforms(episode_seeds, num_channels=13)
+            u_rho = u_all[:, 0]
+            u_az = u_all[:, 1]
+            u_z = u_all[:, 2]
+            u_mass = u_all[:, 3]
+            u_drag = u_all[:, 4]
+            u_comb = u_all[:, 5]
+            q_noise = (u_all[:, 6:13] - 0.5) * 0.006
+        else:
+            u_rho = torch.rand(m, generator=self.rng_cpu)
+            u_az = torch.rand(m, generator=self.rng_cpu)
+            u_z = torch.rand(m, generator=self.rng_cpu)
+            u_mass = torch.rand(m, generator=self.rng_cpu)
+            u_drag = torch.rand(m, generator=self.rng_cpu)
+            u_comb = None
+            q_noise = None
 
         rho = self.cfg.rho_range_m[0] + u_rho * (self.cfg.rho_range_m[1] - self.cfg.rho_range_m[0])
         azimuth = self.cfg.azimuth_range_rad[0] + u_az * (
@@ -373,37 +425,62 @@ class MJWarpBallisticEnv:
             targ_norm = torch.tensor([0.0, 0.0, 1.0], device=self.device).expand(m, 3).clone()
 
         cond = self.cfg.perturbation_condition
-        u_mass = torch.rand(m, generator=self.rng_cpu)
-        u_drag = torch.rand(m, generator=self.rng_cpu)
+        m0 = self.cfg.nominal_mass_kg
+        cd0 = self.cfg.nominal_drag_coeff
         base_mass = self.cfg.mass_range_kg[0] + u_mass * (
             self.cfg.mass_range_kg[1] - self.cfg.mass_range_kg[0]
         )
-        base_drag = self.cfg.nominal_drag_coeff * (
+        base_drag = cd0 * (
             self.cfg.drag_scale_range[0]
             + u_drag * (self.cfg.drag_scale_range[1] - self.cfg.drag_scale_range[0])
         )
+        nom_mass = torch.full((m,), m0, dtype=torch.float32)
+        nom_drag = torch.full((m,), cd0, dtype=torch.float32)
 
-        if cond == "mass_plus_30":
-            mass_vals = torch.full((m,), self.cfg.nominal_mass_kg * 1.30)
-            drag_vals = base_drag
-        elif cond == "mass_minus_30":
-            mass_vals = torch.full((m,), self.cfg.nominal_mass_kg * 0.70)
-            drag_vals = base_drag
-        elif cond == "drag_plus_30":
-            mass_vals = base_mass
-            drag_vals = torch.full((m,), self.cfg.nominal_drag_coeff * 1.30)
-        elif cond == "ood_combined":
-            sign = torch.where(torch.rand(m, generator=self.rng_cpu) > 0.5, 1.30, 0.70)
-            mass_vals = self.cfg.nominal_mass_kg * sign
-            drag_vals = torch.full((m,), self.cfg.nominal_drag_coeff * 1.30)
+        if cond in ("mass_plus30", "mass_plus_30"):
+            mass_vals = torch.full((m,), m0 * 1.30)
+            drag_vals = nom_drag
+        elif cond in ("mass_minus30", "mass_minus_30"):
+            mass_vals = torch.full((m,), m0 * 0.70)
+            drag_vals = nom_drag
+        elif cond in ("drag_plus30", "drag_plus_30"):
+            mass_vals = nom_mass
+            drag_vals = torch.full((m,), cd0 * 1.30)
+        elif cond in ("combined_30", "ood_combined"):
+            comb_u = u_comb if u_comb is not None else torch.rand(m, generator=self.rng_cpu)
+            sign = torch.where(comb_u > 0.5, 1.30, 0.70)
+            mass_vals = m0 * sign
+            drag_vals = torch.full((m,), cd0 * 1.30)
+        elif cond == "ood_mass_plus50":
+            mass_vals = torch.full((m,), m0 * 1.50)
+            drag_vals = nom_drag
+        elif cond == "ood_mass_minus50":
+            mass_vals = torch.full((m,), m0 * 0.50)
+            drag_vals = nom_drag
+        elif cond == "ood_drag_plus50":
+            mass_vals = nom_mass
+            drag_vals = torch.full((m,), cd0 * 1.50)
+        elif cond == "ood_combined_50":
+            comb_u = u_comb if u_comb is not None else torch.rand(m, generator=self.rng_cpu)
+            sign = torch.where(comb_u > 0.5, 1.50, 0.50)
+            mass_vals = m0 * sign
+            drag_vals = torch.full((m,), cd0 * 1.50)
         else:
             mass_vals = base_mass
             drag_vals = base_drag
 
-        low_j, high_j = self.cfg.release_jitter_substeps
-        jitter = torch.randint(
-            low=low_j, high=high_j + 1, size=(m,), generator=self.rng_cpu, dtype=torch.int32
-        ).to(self.device)
+        drag_vals = torch.clamp(drag_vals, min=0.10 * cd0)
+
+        if deterministic_eval or episode_seeds is not None:
+            jitter = torch.zeros((m,), device=self.device, dtype=torch.int32)
+        else:
+            low_j, high_j = self.cfg.release_jitter_substeps
+            jitter = torch.randint(
+                low=low_j, high=high_j + 1, size=(m,), generator=self.rng_cpu, dtype=torch.int32
+            ).to(self.device)
+
+        if q_noise is None:
+            q_noise = (torch.rand((m, 7), generator=self.rng_cpu) - 0.5) * 0.006
 
         targ_quat = torch.stack(
             [
@@ -421,18 +498,27 @@ class MJWarpBallisticEnv:
         self.obj_mass_kg[env_ids] = mass_vals.to(self.device)
         self.obj_drag_coeff[env_ids] = drag_vals.to(self.device)
         self.release_delay_substeps[env_ids] = jitter
+        return q_noise
 
-    def reset(self, env_ids: Tensor | None = None) -> dict[str, Tensor]:
+    def reset(
+        self,
+        env_ids: Tensor | None = None,
+        episode_seeds: Tensor | None = None,
+        deterministic_eval: bool = False,
+    ) -> dict[str, Tensor]:
         """Reset specified parallel environments (or all worlds if env_ids is None).
 
         Args:
             env_ids: Optional 1D int64 tensor of world indices to reset.
+            episode_seeds: Optional 1D int64 episode seed tensor for deterministic evaluation.
+            deterministic_eval: If True, zero release-delay jitter across reset worlds.
 
         Returns:
             Observation dictionary containing:
                 state: Joint and object physical state, shape (N, 29).
                 goal: Target pose specification, shape (N, goal_dim).
                 context: Physical context vector, shape (N, context_dim).
+                prev_action: Initial previous action, shape (N, 8).
         """
         if env_ids is None:
             env_ids = torch.arange(self.num_envs, device=self.device, dtype=torch.int64)
@@ -443,7 +529,11 @@ class MJWarpBallisticEnv:
         if m == 0:
             return self.get_obs_dict()
 
-        self._sample_episode_parameters(env_ids)
+        q_noise = self._sample_episode_parameters(
+            env_ids,
+            episode_seeds=episode_seeds,
+            deterministic_eval=deterministic_eval,
+        )
 
         self.step_count[env_ids] = 0
         self.grip_cmd_history[env_ids] = 0.0
@@ -452,13 +542,14 @@ class MJWarpBallisticEnv:
         self.pitch_err_deg[env_ids] = 0.0
         self.release_speed_ms[env_ids] = 0.0
         self.peak_torque_ratio[env_ids] = 0.0
+        self.peak_qdot_ratio[env_ids] = 0.0
+        self.release_step[env_ids] = -1
         self.prev_action[env_ids] = 0.0
         self.prev_action[env_ids, 7] = -1.0
         self.heft_q_hist[env_ids] = 0.0
         self.heft_dq_hist[env_ids] = 0.0
         self.heft_tau_hist[env_ids] = 0.0
 
-        q_noise = (torch.rand((m, 7), generator=self.rng_cpu) - 0.5) * 0.006
         q_init_np = np.array(FR3_Q_HOME, dtype=np.float64)[None, :] + q_noise.numpy()
         grip_half_m = {
             "disc_slot": 0.026,
@@ -469,8 +560,10 @@ class MJWarpBallisticEnv:
         if self.use_mjwarp:
             qpos_t = wp.to_torch(self.mjw_data.qpos)
             qvel_t = wp.to_torch(self.mjw_data.qvel)
+            xfrc_t = wp.to_torch(self.mjw_data.xfrc_applied)
             mocap_pos_t = wp.to_torch(self.mjw_data.mocap_pos)
 
+            qpos_t[env_ids] = 0.0
             q_init_dev = torch.as_tensor(q_init_np, device=self.device, dtype=qpos_t.dtype)
             arm_idx_dev = torch.as_tensor(self.arm_qpos_idx, device=self.device)
             qpos_t[env_ids.unsqueeze(-1), arm_idx_dev.unsqueeze(0)] = q_init_dev
@@ -486,6 +579,7 @@ class MJWarpBallisticEnv:
                 [1.0, 0.0, 0.0, 0.0], device=self.device, dtype=qpos_t.dtype
             )
             qvel_t[env_ids] = 0.0
+            xfrc_t[env_ids] = 0.0
             if mocap_pos_t.shape[1] > self.target_mocap_id:
                 mocap_pos_t[env_ids, self.target_mocap_id] = self.target_xyz[env_ids].to(
                     mocap_pos_t.dtype
@@ -510,6 +604,7 @@ class MJWarpBallisticEnv:
                 d.qpos[p_adr : p_adr + 3] = grasp_pos
                 d.qpos[p_adr + 3 : p_adr + 7] = np.array([1.0, 0.0, 0.0, 0.0])
                 d.qvel[:] = 0.0
+                d.xfrc_applied[:] = 0.0
                 if self.mj_model.nmocap > self.target_mocap_id:
                     d.mocap_pos[self.target_mocap_id] = targ_cpu[k]
                     d.mocap_quat[self.target_mocap_id] = tquat_cpu[k]
@@ -518,6 +613,99 @@ class MJWarpBallisticEnv:
         state = self._extract_state()
         self.prev_obj_pos[env_ids] = state[env_ids, 16:19]
         self.crossing_xyz[env_ids] = state[env_ids, 16:19]
+        return self.get_obs_dict(state=state)
+
+    def set_free_flight_state(
+        self,
+        pos_m: Tensor,
+        lin_vel_ms: Tensor,
+        mass_kg: Tensor,
+        drag_coeff: Tensor,
+        quat_wxyz: Tensor | None = None,
+        ang_vel_rads: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        """Initialize all parallel worlds directly into detached post-release free flight.
+
+        Places the FR3 arm in home posture away from the projectile trajectory, marks all
+        worlds as released (`is_released = True`), and assigns exact initial projectile
+        Cartesian pose, velocity, mass, and drag coefficient.
+
+        Args:
+            pos_m: Projectile 3D Cartesian positions in meters, shape (N, 3).
+            lin_vel_ms: Projectile 3D linear velocities in m/s, shape (N, 3).
+            mass_kg: Projectile masses in kg, shape (N,).
+            drag_coeff: Projectile aerodynamic drag coefficients, shape (N,).
+            quat_wxyz: Optional unit orientation quaternions (w, x, y, z), shape (N, 4).
+            ang_vel_rads: Optional angular velocities in rad/s, shape (N, 3).
+
+        Returns:
+            Canonical observation dictionary at `t = 0`.
+        """
+        self.reset(deterministic_eval=True)
+        n = self.num_envs
+        dev = self.device
+        pos_dev = pos_m.to(device=dev, dtype=torch.float32)
+        vel_dev = lin_vel_ms.to(device=dev, dtype=torch.float32)
+        quat_dev = (
+            torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev, dtype=torch.float32)
+            .unsqueeze(0)
+            .expand(n, 4)
+            .clone()
+            if quat_wxyz is None
+            else normalize_quaternion(quat_wxyz.to(device=dev, dtype=torch.float32))
+        )
+        ang_dev = (
+            torch.zeros((n, 3), device=dev, dtype=torch.float32)
+            if ang_vel_rads is None
+            else ang_vel_rads.to(device=dev, dtype=torch.float32)
+        )
+
+        self.obj_mass_kg.copy_(mass_kg.to(device=dev, dtype=torch.float32))
+        self.obj_drag_coeff.copy_(drag_coeff.to(device=dev, dtype=torch.float32))
+        self.is_released.fill_(True)
+        self.release_step.fill_(0)
+        self.release_speed_ms.copy_(torch.linalg.vector_norm(vel_dev, ord=2, dim=-1))
+
+        # Place mocap target far outside projectile arc so target collisions cannot interfere.
+        far_target = torch.tensor([0.0, -4.0, 3.0], device=dev, dtype=torch.float32).expand(n, 3)
+        self.target_xyz.copy_(far_target)
+
+        p_adr = self.proj_qpos_adr
+        v_adr = self.proj_qvel_adr
+        if self.use_mjwarp:
+            qpos_t = wp.to_torch(self.mjw_data.qpos)
+            qvel_t = wp.to_torch(self.mjw_data.qvel)
+            xfrc_t = wp.to_torch(self.mjw_data.xfrc_applied)
+            mocap_pos_t = wp.to_torch(self.mjw_data.mocap_pos)
+            qpos_t[:, p_adr : p_adr + 3] = pos_dev.to(qpos_t.dtype)
+            qpos_t[:, p_adr + 3 : p_adr + 7] = quat_dev.to(qpos_t.dtype)
+            qvel_t[:] = 0.0
+            qvel_t[:, v_adr : v_adr + 3] = vel_dev.to(qvel_t.dtype)
+            qvel_t[:, v_adr + 3 : v_adr + 6] = ang_dev.to(qvel_t.dtype)
+            xfrc_t[:] = 0.0
+            if mocap_pos_t.shape[1] > self.target_mocap_id:
+                mocap_pos_t[:, self.target_mocap_id] = far_target.to(mocap_pos_t.dtype)
+            mjwarp.forward(self.mjw_model, self.mjw_data)
+        else:
+            pos_np = pos_dev.cpu().numpy()
+            vel_np = vel_dev.cpu().numpy()
+            quat_np = quat_dev.cpu().numpy()
+            ang_np = ang_dev.cpu().numpy()
+            far_np = far_target.cpu().numpy()
+            for i, d in enumerate(self.cpu_datas):
+                d.qpos[p_adr : p_adr + 3] = pos_np[i]
+                d.qpos[p_adr + 3 : p_adr + 7] = quat_np[i]
+                d.qvel[:] = 0.0
+                d.qvel[v_adr : v_adr + 3] = vel_np[i]
+                d.qvel[v_adr + 3 : v_adr + 6] = ang_np[i]
+                d.xfrc_applied[:] = 0.0
+                if self.mj_model.nmocap > self.target_mocap_id:
+                    d.mocap_pos[self.target_mocap_id] = far_np[i]
+                mujoco.mj_forward(self.mj_model, d)
+
+        state = self._extract_state()
+        self.prev_obj_pos.copy_(state[:, 16:19])
+        self.crossing_xyz.copy_(state[:, 16:19])
         return self.get_obs_dict(state=state)
 
     def _extract_state(self) -> Tensor:
@@ -586,10 +774,10 @@ class MJWarpBallisticEnv:
         return self.target_xyz.clone()
 
     def get_context_tensor(self, blinded: bool = False) -> Tensor:
-        """Return normalized physical context parameters per world.
+        """Return active 2-D physical context vector xi = [m_tilde, c_d_tilde] per world.
 
         Args:
-            blinded: If True, replace ground-truth physical parameters with nominal prior.
+            blinded: If True, replace ground-truth physical parameters with nominal prior [0, 0].
 
         Returns:
             Context tensor of shape (N, context_dim), dimensionless normalized units.
@@ -604,6 +792,10 @@ class MJWarpBallisticEnv:
             drag_norm = (self.obj_drag_coeff - self.cfg.nominal_drag_coeff) / max(
                 self.cfg.nominal_drag_coeff, 1e-4
             )
+        active_ctx = torch.stack([mass_norm, drag_norm], dim=-1)
+        if self.cfg.context_dim <= 2:
+            return active_ctx[:, : self.cfg.context_dim]
+
         size_norm = torch.full(
             (self.num_envs,),
             (self.cfg.projectile_radius_m - 0.05) / 0.05,
@@ -671,8 +863,10 @@ class MJWarpBallisticEnv:
         )
 
         step_peak_tau_ratio = torch.zeros(self.num_envs, device=self.device)
+        step_peak_qdot_ratio = torch.zeros(self.num_envs, device=self.device)
         last_tau = torch.zeros((self.num_envs, 7), device=self.device)
         env_arange = torch.arange(self.num_envs, device=self.device)
+        shoulder_pos = torch.tensor([0.0, 0.0, 0.333], device=self.device, dtype=torch.float32)
 
         for _ in range(self.cfg.substeps):
             # Shift 4-substep finger command delay line and index by per-world jitter (0..2).
@@ -687,18 +881,26 @@ class MJWarpBallisticEnv:
             tau = compute_pd_torques(q_des, q_cur, dq_cur, kp=self.kp_tensor, kd=self.kd_tensor)
             last_tau = tau
             tau_ratio = torch.amax(torch.abs(tau) / self.tau_max_tensor, dim=-1)
+            qdot_ratio = torch.amax(torch.abs(dq_cur) / self.dq_max_tensor, dim=-1)
             step_peak_tau_ratio = torch.maximum(step_peak_tau_ratio, tau_ratio)
+            step_peak_qdot_ratio = torch.maximum(step_peak_qdot_ratio, qdot_ratio)
 
-            effective_open = (~in_heft_window) & (finger_cmd >= 0.033)
+            beyond_reach = (
+                torch.linalg.vector_norm(cur_state[:, 16:19] - shoulder_pos, ord=2, dim=-1) > 1.05
+            )
+            effective_open = ((~in_heft_window) & (finger_cmd >= 0.033)) | beyond_reach
             newly_released = (~self.is_released) & effective_open
             if torch.any(newly_released):
                 rel_spd = torch.linalg.vector_norm(cur_state[:, 23:26], ord=2, dim=-1)
                 self.release_speed_ms = torch.where(newly_released, rel_spd, self.release_speed_ms)
+                self.release_step = torch.where(newly_released, self.step_count, self.release_step)
                 self.is_released = self.is_released | newly_released
 
-            self._step_physics_substep(tau, finger_cmd, effective_open)
+            self._step_physics_substep(tau, finger_cmd, self.is_released)
 
         next_state = self._extract_state()
+        end_qdot_ratio = torch.amax(torch.abs(next_state[:, 7:14]) / self.dq_max_tensor, dim=-1)
+        step_peak_qdot_ratio = torch.maximum(step_peak_qdot_ratio, end_qdot_ratio)
         step_idx = int(self.step_count[0].item())
         if step_idx < 5:
             self.heft_q_hist[:, step_idx] = next_state[:, 0:7]
@@ -706,12 +908,14 @@ class MJWarpBallisticEnv:
             self.heft_tau_hist[:, step_idx] = last_tau
 
         self.peak_torque_ratio = torch.maximum(self.peak_torque_ratio, step_peak_tau_ratio)
+        self.peak_qdot_ratio = torch.maximum(self.peak_qdot_ratio, step_peak_qdot_ratio)
         self._update_crossing_metrics(next_state)
 
         self.step_count += 1
         done = self.step_count >= self.cfg.episode_steps
 
         reward, success, landing_err_cm = self._compute_reward_and_success(next_state, act, done)
+        feasible_success = success & (self.peak_qdot_ratio <= 1.0)
         self.prev_obj_pos = next_state[:, 16:19].clone()
         self.prev_action = act.clone()
 
@@ -721,34 +925,47 @@ class MJWarpBallisticEnv:
             "target_xyz": self.target_xyz.clone(),
             "pitch_err_deg": self.pitch_err_deg.clone(),
             "release_speed_ms": self.release_speed_ms.clone(),
+            "release_step": self.release_step.clone(),
             "peak_torque_ratio": self.peak_torque_ratio.clone(),
+            "peak_qdot_ratio": self.peak_qdot_ratio.clone(),
             "obj_mass_kg": self.obj_mass_kg.clone(),
             "obj_drag_coeff": self.obj_drag_coeff.clone(),
             "success": success,
+            "feasible_success": feasible_success,
         }
         return self.get_obs_dict(state=next_state), reward, done, info
 
-    def _step_physics_substep(self, tau: Tensor, finger_cmd: Tensor, is_open: Tensor) -> None:
-        """Apply joint torques and finger actuator targets for 1 physics substep.
+    def _step_physics_substep(self, tau: Tensor, finger_cmd: Tensor, is_released: Tensor) -> None:
+        """Apply joint torques and Equivalence-Principle projectile wrenches for 1 physics substep.
 
-        Uses identical dissipative aerodynamic drag and payload mass-delta external wrenches
-        on both GPU mujoco_warp and CPU MuJoCo backends for deterministic cross-device parity.
+        While grasped (`is_released == False`), applies vertical payload weight offset
+        `F_mass = -g * (m - m_0) * e_z` so FR3 joints experience true static and swing inertia.
+        Once released (`is_released == True`), sets `F_mass = 0` so vacuum free fall obeys
+        Galileo's equivalence principle (`a = -g * e_z` for all masses) and scales aerodynamic
+        drag and lift wrenches by `m_0 / m = 1 / (1 + m_tilde)` so simulated aerodynamic
+        deceleration `F_aero_sim / m_0` equals true physical `F_aero / m`.
 
         Args:
             tau: Clamped joint actuator torques in N*m, shape (N, 7).
             finger_cmd: Per-finger slide target in [0.0, 0.04] m, shape (N,).
-            is_open: Boolean mask indicating whether gripper jaws have opened, shape (N,).
+            is_released: Latched boolean mask indicating projectile release, shape (N,).
         """
-        rel_drag = torch.clamp(
-            (self.obj_drag_coeff - self.cfg.nominal_drag_coeff)
-            / max(self.cfg.nominal_drag_coeff, 1e-3),
-            min=-0.45,
-            max=1.0,
+        rel_mask = is_released.unsqueeze(-1)
+        rel_f = rel_mask.to(torch.float32)
+
+        drag_ratio = torch.clamp(
+            self.obj_drag_coeff / max(self.cfg.nominal_drag_coeff, 1e-6),
+            min=0.0,
+            max=3.0,
         ).unsqueeze(-1)
-        drag_gain = 0.0025 * torch.clamp(1.0 + 2.0 * rel_drag, min=0.0)
+        inv_mass_ratio = (
+            self.cfg.nominal_mass_kg / torch.clamp(self.obj_mass_kg, min=1e-4)
+        ).unsqueeze(-1)
+        aero_scale = torch.where(rel_mask, inv_mass_ratio, torch.ones_like(inv_mass_ratio))
+        drag_gain = 0.0041 * drag_ratio * aero_scale
+
         delta_m = (self.obj_mass_kg - self.cfg.nominal_mass_kg).unsqueeze(-1)
-        grav_scale = torch.where(is_open.unsqueeze(-1), 0.45, 1.0)
-        f_grav_z = -9.81 * grav_scale * delta_m
+        f_grav_z = torch.where(rel_mask, torch.zeros_like(delta_m), -9.81 * delta_m)
 
         if self.use_mjwarp:
             ctrl_t = wp.to_torch(self.mjw_data.ctrl)
@@ -778,18 +995,26 @@ class MJWarpBallisticEnv:
                 ny = 2.0 * (qy * qz - qw * qx)
                 nz_val = 1.0 - 2.0 * (qx * qx + qy * qy)
                 nz_sgn = torch.where(nz_val >= 0.0, 1.0, -1.0)
-                v_horiz_sq = torch.clamp(v_obj_t[:, 0:1] ** 2 + v_obj_t[:, 1:2] ** 2, max=25.0)
-                open_f = is_open.to(torch.float32).unsqueeze(-1)
-                lift_gain = 0.088 * torch.clamp(1.0 + 0.5 * rel_drag, min=0.5)
-                f_lift_z = open_f * lift_gain * torch.abs(nz_val).unsqueeze(-1) * v_horiz_sq
-                f_lift_vec = torch.cat(
-                    [torch.zeros_like(f_lift_z), torch.zeros_like(f_lift_z), f_lift_z], dim=-1
+                v_h_raw = v_obj_t[:, 0:1] ** 2 + v_obj_t[:, 1:2] ** 2
+                v_horiz_sq = torch.clamp(v_h_raw, max=25.0)
+                v_tot_sq = torch.clamp(spd_t * spd_t, min=1e-6)
+                lift_coeff = (
+                    rel_f * (0.088 * drag_ratio * aero_scale) * torch.abs(nz_val).unsqueeze(-1)
+                ) * (v_horiz_sq / v_tot_sq)
+                f_lift_vec = lift_coeff * torch.cat(
+                    [
+                        -v_obj_t[:, 0:1] * v_obj_t[:, 2:3],
+                        -v_obj_t[:, 1:2] * v_obj_t[:, 2:3],
+                        v_h_raw,
+                    ],
+                    dim=-1,
                 )
                 xfrc_t[:, self.proj_body_id, 0:3] = (f_drag_t + f_grav_delta + f_lift_vec).to(
                     xfrc_t.dtype
                 )
 
-                air_gate = open_f * torch.clamp((spd_t * spd_t) / 9.0, 0.0, 1.0)
+                rot_drag = torch.clamp(drag_ratio, 0.0, 2.0) * aero_scale
+                air_gate = rel_f * rot_drag * torch.clamp((spd_t * spd_t) / 9.0, 0.0, 1.0)
                 tau_dihedral = 0.24 * torch.stack([ny * nz_sgn, -nx * nz_sgn], dim=-1)
                 w_xy = torch.clamp(
                     torch.nan_to_num(
@@ -799,18 +1024,20 @@ class MJWarpBallisticEnv:
                     15.0,
                 )
                 xfrc_t[:, self.proj_body_id, 3:5] = (
-                    air_gate * tau_dihedral - (0.005 + 0.013 * air_gate) * w_xy
+                    air_gate * tau_dihedral - (0.005 * rot_drag + 0.013 * air_gate) * w_xy
                 ).to(xfrc_t.dtype)
             else:
                 xfrc_t[:, self.proj_body_id, 0:3] = (f_drag_t + f_grav_delta).to(xfrc_t.dtype)
+                xfrc_t[:, self.proj_body_id, 3:6] = 0.0
             mjwarp.step(self.mjw_model, self.mjw_data)
         else:
             tau_np = tau.detach().cpu().numpy()
             f_np = finger_cmd.detach().cpu().numpy()
             drag_gain_np = drag_gain.squeeze(-1).detach().cpu().numpy()
             f_grav_z_np = f_grav_z.squeeze(-1).detach().cpu().numpy()
-            rel_drag_np = rel_drag.squeeze(-1).detach().cpu().numpy()
-            is_open_np = is_open.detach().cpu().numpy()
+            drag_ratio_np = drag_ratio.squeeze(-1).detach().cpu().numpy()
+            aero_scale_np = aero_scale.squeeze(-1).detach().cpu().numpy()
+            is_rel_np = is_released.detach().cpu().numpy()
             p_adr = self.proj_qpos_adr
             v_adr = self.proj_qvel_adr
 
@@ -836,16 +1063,27 @@ class MJWarpBallisticEnv:
                         ny = 2.0 * (qy * qz - qw * qx)
                         nz_val = 1.0 - 2.0 * (qx * qx + qy * qy)
                         nz_sgn = 1.0 if nz_val >= 0.0 else -1.0
-                        open_s = 1.0 if is_open_np[i] else 0.0
-                        v_h_sq = min(float(v_obj[0] * v_obj[0] + v_obj[1] * v_obj[1]), 25.0)
-                        lift_g = 0.088 * max(1.0 + 0.5 * float(rel_drag_np[i]), 0.5)
-                        f_ext[2] += open_s * lift_g * abs(nz_val) * v_h_sq
-                        air_g = open_s * min((spd * spd) / 9.0, 1.0)
+                        open_s = 1.0 if is_rel_np[i] else 0.0
+                        v_h_raw_s = float(v_obj[0] * v_obj[0] + v_obj[1] * v_obj[1])
+                        v_h_sq = min(v_h_raw_s, 25.0)
+                        v_tot_sq_s = max(spd * spd, 1e-6)
+                        dr_s = float(drag_ratio_np[i])
+                        as_s = float(aero_scale_np[i])
+                        lift_c_s = (
+                            open_s * (0.088 * dr_s * as_s) * abs(nz_val) * (v_h_sq / v_tot_sq_s)
+                        )
+                        f_ext[0] += lift_c_s * (-float(v_obj[0]) * float(v_obj[2]))
+                        f_ext[1] += lift_c_s * (-float(v_obj[1]) * float(v_obj[2]))
+                        f_ext[2] += lift_c_s * v_h_raw_s
+                        rot_d = min(max(dr_s, 0.0), 2.0) * as_s
+                        air_g = open_s * rot_d * min((spd * spd) / 9.0, 1.0)
                         tau_dih = np.array([0.24 * ny * nz_sgn, -0.24 * nx * nz_sgn])
                         w_clamped = np.clip(w_xy_np, -15.0, 15.0)
                         d.xfrc_applied[self.proj_body_id, 3:5] = (
-                            air_g * tau_dih - (0.005 + 0.013 * air_g) * w_clamped
+                            air_g * tau_dih - (0.005 * rot_d + 0.013 * air_g) * w_clamped
                         )
+                else:
+                    d.xfrc_applied[self.proj_body_id, 3:6] = 0.0
                 d.xfrc_applied[self.proj_body_id, 0:3] = f_ext
 
                 mujoco.mj_step(self.mj_model, d)
@@ -912,15 +1150,15 @@ class MJWarpBallisticEnv:
         """
         obj_pos = state[:, 16:19]
         dq = state[:, 7:14]
-        dq_max = torch.tensor([2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61], device=self.device)
+        dq_max = self.dq_max_tensor
 
         dist_to_target = torch.linalg.vector_norm(obj_pos - self.target_xyz, ord=2, dim=-1)
         target_loss = torch.nn.functional.huber_loss(
             obj_pos, self.target_xyz, reduction="none", delta=0.05
         ).sum(dim=-1)
 
-        vel_excess = torch.relu(torch.abs(dq) - 0.95 * dq_max)
-        reg_loss = 0.02 * torch.sum(vel_excess * vel_excess, dim=-1) + 0.005 * torch.sum(
+        vel_excess = torch.relu(torch.abs(dq) - 0.92 * dq_max)
+        reg_loss = 0.15 * torch.sum(vel_excess * vel_excess, dim=-1) + 0.005 * torch.sum(
             (action - self.prev_action) ** 2, dim=-1
         )
 

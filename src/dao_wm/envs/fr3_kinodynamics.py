@@ -12,37 +12,37 @@ PHYSICS_SUBSTEPS: int = 4
 GRIPPER_WIDTH_MIN_M: float = 0.0
 GRIPPER_WIDTH_MAX_M: float = 0.08
 
-# Joint position lower bounds in radians, shape (7,).
+# Official Franka Research 3 (FCI) joint position lower bounds in radians, shape (7,).
 FR3_Q_MIN: tuple[float, ...] = (
-    -2.8973,
-    -1.7628,
-    -2.8973,
-    -3.0718,
-    -2.8973,
-    -0.0175,
-    -2.8973,
+    -2.7437,
+    -1.7837,
+    -2.9007,
+    -3.0421,
+    -2.8065,
+    0.5445,
+    -3.0159,
 )
 
-# Joint position upper bounds in radians, shape (7,).
+# Official Franka Research 3 (FCI) joint position upper bounds in radians, shape (7,).
 FR3_Q_MAX: tuple[float, ...] = (
-    2.8973,
-    1.7628,
-    2.8973,
-    -0.0698,
-    2.8973,
-    3.7525,
-    2.8973,
+    2.7437,
+    1.7837,
+    2.9007,
+    -0.1518,
+    2.8065,
+    4.5169,
+    3.0159,
 )
 
-# Maximum joint angular speeds in rad/s, shape (7,).
+# Official Franka Research 3 (FCI) maximum joint angular speeds in rad/s, shape (7,).
 FR3_DQ_MAX: tuple[float, ...] = (
-    2.1750,
-    2.1750,
-    2.1750,
-    2.1750,
-    2.6100,
-    2.6100,
-    2.6100,
+    2.62,
+    2.62,
+    2.62,
+    2.62,
+    5.26,
+    4.18,
+    5.26,
 )
 
 # Maximum joint angular accelerations in rad/s^2, shape (7,).
