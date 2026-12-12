@@ -175,6 +175,7 @@ def enforce_hardware_quarantine(
     output_paths: Sequence[Path | str] | Path | str | None = None,
     expected_gpu: str | None = None,
     gpu_name_override: str | None = None,
+    require_cuda: bool = True,
 ) -> str:
     """Enforce workstation GPU quarantine and cluster GPU homogeneity invariants.
 
@@ -187,6 +188,9 @@ def enforce_hardware_quarantine(
         output_paths: Optional target output file or directory path(s) to validate.
         expected_gpu: Optional case-insensitive GPU model substring required in manuscript mode.
         gpu_name_override: Optional synthetic GPU name used strictly for unit testing.
+        require_cuda: Whether an active CUDA GPU must be bound on the current host (True for
+            simulation/training workers; False for CPU login-node aggregation after provenance
+            verification of recorded GPU metadata).
 
     Returns:
         Verified active GPU device name string.
@@ -223,7 +227,7 @@ def enforce_hardware_quarantine(
             if not _is_subpath(res_p, temp_root):
                 raise RuntimeError(HARDWARE_QUARANTINE_MSG)
 
-    if mode == "manuscript":
+    if mode == "manuscript" and require_cuda:
         if gpu_name_override is None and not torch.cuda.is_available():
             raise RuntimeError("Manuscript execution requires a CUDA-capable cluster GPU.")
         if expected_gpu and expected_gpu.lower() not in gpu_name.lower():

@@ -13,18 +13,19 @@ WORK_ROOT="${DAO_WM_WORK_ROOT:-/scratch3/workspace/${USER}_dao_wm}"
 export DAO_WM_WORK_ROOT="${WORK_ROOT}"
 export DAO_WM_EXPECTED_GPU="${EXPECTED_GPU}"
 
-mkdir -p "${WORK_ROOT}/runs" "${WORK_ROOT}/datasets" "${WORK_ROOT}/logs" logs
-if [[ ! -e runs ]]; then
-    ln -s "${WORK_ROOT}/runs" runs
-fi
-if [[ ! -e logs && -d "${WORK_ROOT}/logs" ]]; then
-    ln -s "${WORK_ROOT}/logs" logs
-fi
+mkdir -p "${WORK_ROOT}/runs" "${WORK_ROOT}/datasets" "${WORK_ROOT}/logs"
+for LINK_DIR in logs runs datasets; do
+    if [[ ! -e "${LINK_DIR}" ]]; then
+        ln -s "${WORK_ROOT}/${LINK_DIR}" "${LINK_DIR}"
+    fi
+done
 
 echo "=== Auditing Unity GPU partition (${PARTITION}) for homogeneous constraint (${CONSTRAINT}) ==="
 if command -v sinfo >/dev/null 2>&1; then
     sinfo -p "${PARTITION}" -o "%P %G %f %m %D"
 fi
+
+ENV_BOOTSTRAP="set -euo pipefail; [[ -f .unity_work_root.sh ]] && source .unity_work_root.sh; set +u; if command -v module >/dev/null 2>&1; then module purge; module load conda/latest; module load cuda/12.6 2>/dev/null || module load cuda 2>/dev/null || true; elif [[ -f ~/.bashrc ]]; then source ~/.bashrc || true; fi; if command -v conda >/dev/null 2>&1; then eval \"\$(conda shell.bash hook)\"; if [[ -d '${WORK_ROOT}/envs/dao_wm' ]]; then conda activate '${WORK_ROOT}/envs/dao_wm'; else conda activate '${DAO_WM_CONDA_ENV:-daowm}'; fi; fi; set -u; export MUJOCO_GL=egl; export PYTHONPATH=\"\${PWD}:\${PYTHONPATH:-}\""
 
 # Stage 0: Pre-build ScriptedElite demonstration datasets once so Stage 1 scripted AC-BC jobs share them cleanly.
 SCRIPTED_DS_JOBID=$(sbatch --parsable \
@@ -37,7 +38,7 @@ SCRIPTED_DS_JOBID=$(sbatch --parsable \
   --time=00:25:00 \
   --output=logs/p3_ds_scripted_%j.out \
   --error=logs/p3_ds_scripted_%j.err \
-  --wrap="set -euo pipefail; [[ -f .unity_work_root.sh ]] && source .unity_work_root.sh; source ~/.bashrc || true; if [[ -d '${WORK_ROOT}/envs/dao_wm' ]]; then conda activate '${WORK_ROOT}/envs/dao_wm'; else conda activate '${DAO_WM_CONDA_ENV:-daowm}'; fi; export WARP_CACHE_PATH=\"\${TMPDIR:-/tmp}/warp_ds_\${SLURM_JOB_ID}\"; mkdir -p \"\${WARP_CACHE_PATH}\"; python scripts/phase3_build_bc_datasets.py --mode manuscript --kind scripted --runs-root '${WORK_ROOT}/runs' --datasets-root '${WORK_ROOT}/datasets' --expected-gpu '${EXPECTED_GPU}'")
+  --wrap="${ENV_BOOTSTRAP}; export WARP_CACHE_PATH=\"\${TMPDIR:-/tmp}/warp_ds_\${SLURM_JOB_ID}\"; mkdir -p \"\${WARP_CACHE_PATH}\"; python scripts/phase3_build_bc_datasets.py --mode manuscript --kind scripted --runs-root '${WORK_ROOT}/runs' --datasets-root '${WORK_ROOT}/datasets' --expected-gpu '${EXPECTED_GPU}'")
 echo "Submitted Stage 0 ScriptedElite Dataset Job: ${SCRIPTED_DS_JOBID}"
 
 # Stage 1a: Online main benchmark (DAO-WM + PPO) and all 11 leave-one-out ablations (210 jobs).
@@ -75,7 +76,7 @@ DATASET_JOBID=$(sbatch --parsable \
   --dependency="afterok:${STAGE1_ONLINE_JOBID}" \
   --output=logs/p3_ds_oracle_%j.out \
   --error=logs/p3_ds_oracle_%j.err \
-  --wrap="set -euo pipefail; [[ -f .unity_work_root.sh ]] && source .unity_work_root.sh; source ~/.bashrc || true; if [[ -d '${WORK_ROOT}/envs/dao_wm' ]]; then conda activate '${WORK_ROOT}/envs/dao_wm'; else conda activate '${DAO_WM_CONDA_ENV:-daowm}'; fi; export WARP_CACHE_PATH=\"\${TMPDIR:-/tmp}/warp_ora_\${SLURM_JOB_ID}\"; mkdir -p \"\${WARP_CACHE_PATH}\"; python scripts/phase3_build_bc_datasets.py --mode manuscript --kind all --runs-root '${WORK_ROOT}/runs' --datasets-root '${WORK_ROOT}/datasets' --expected-gpu '${EXPECTED_GPU}'")
+  --wrap="${ENV_BOOTSTRAP}; export WARP_CACHE_PATH=\"\${TMPDIR:-/tmp}/warp_ora_\${SLURM_JOB_ID}\"; mkdir -p \"\${WARP_CACHE_PATH}\"; python scripts/phase3_build_bc_datasets.py --mode manuscript --kind all --runs-root '${WORK_ROOT}/runs' --datasets-root '${WORK_ROOT}/datasets' --expected-gpu '${EXPECTED_GPU}'")
 echo "Submitted Stage 2a OracleExpert Dataset Builder (afterok:${STAGE1_ONLINE_JOBID}): ${DATASET_JOBID}"
 
 # Stage 2b: Offline Oracle BC / AC-BC array (45 jobs, fast 20-minute wall-time allocation).
@@ -102,10 +103,10 @@ DIAG_JOBID=$(sbatch --parsable \
   --dependency="afterok:${STAGE1_ONLINE_JOBID}" \
   --output=logs/p3_grad_trust_%j.out \
   --error=logs/p3_grad_trust_%j.err \
-  --wrap="set -euo pipefail; [[ -f .unity_work_root.sh ]] && source .unity_work_root.sh; source ~/.bashrc || true; if [[ -d '${WORK_ROOT}/envs/dao_wm' ]]; then conda activate '${WORK_ROOT}/envs/dao_wm'; else conda activate '${DAO_WM_CONDA_ENV:-daowm}'; fi; export WARP_CACHE_PATH=\"\${TMPDIR:-/tmp}/warp_gt_\${SLURM_JOB_ID}\"; mkdir -p \"\${WARP_CACHE_PATH}\"; python scripts/phase3_gradient_trust.py --mode manuscript --runs-root '${WORK_ROOT}/runs' --expected-gpu '${EXPECTED_GPU}'")
+  --wrap="${ENV_BOOTSTRAP}; export WARP_CACHE_PATH=\"\${TMPDIR:-/tmp}/warp_gt_\${SLURM_JOB_ID}\"; mkdir -p \"\${WARP_CACHE_PATH}\"; python scripts/phase3_gradient_trust.py --mode manuscript --runs-root '${WORK_ROOT}/runs' --expected-gpu '${EXPECTED_GPU}'")
 echo "Submitted Stage 2c Gradient-Trust Diagnostic (afterok:${STAGE1_ONLINE_JOBID}): ${DIAG_JOBID}"
 
 echo "=== Homogeneous Unity pipeline queued (${EXPECTED_GPU}) ==="
 echo "After completion, verify and aggregate via:"
-echo "  python scripts/phase3_verify.py --runs-root '${WORK_ROOT}/runs'"
-echo "  python scripts/phase3_aggregate.py --runs-root '${WORK_ROOT}/runs' --out-dir results"
+echo "  python scripts/phase3_verify.py --runs-root '${WORK_ROOT}/runs' --expected-gpu '${EXPECTED_GPU}'"
+echo "  python scripts/phase3_aggregate.py --runs-root '${WORK_ROOT}/runs' --out-dir results --expected-gpu '${EXPECTED_GPU}'"

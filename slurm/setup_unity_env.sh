@@ -10,16 +10,31 @@ else
 fi
 
 export WORK_ROOT
-mkdir -p "${WORK_ROOT}"/{envs,hf_cache,warp_cache,raw_data,checkpoints,logs,media,containers}
+export DAO_WM_WORK_ROOT="${WORK_ROOT}"
+export CONDA_PKGS_DIRS="${WORK_ROOT}/conda_pkgs"
+export UV_CACHE_DIR="${WORK_ROOT}/uv_cache"
+export UV_LINK_MODE="copy"
+export UV_CONCURRENT_INSTALLS="1"
+export PIP_CACHE_DIR="${WORK_ROOT}/pip_cache"
+export HF_HOME="${WORK_ROOT}/hf_cache"
+export WARP_CACHE_PATH="${WORK_ROOT}/warp_cache/setup"
+
+mkdir -p "${WORK_ROOT}"/{envs,conda_pkgs,uv_cache,pip_cache,hf_cache,warp_cache/setup,runs,datasets,logs,media,raw_data,checkpoints,containers}
 
 printf 'export DAO_WM_WORK_ROOT="%s"\n' "${WORK_ROOT}" > .unity_work_root.sh
-if [[ ! -e logs ]]; then
-    ln -s "${WORK_ROOT}/logs" logs
-fi
 
-module purge
-module load conda/latest
-module load cuda/12.6 2>/dev/null || module load cuda 2>/dev/null || true
+for LINK_DIR in logs runs datasets; do
+    if [[ ! -e "${LINK_DIR}" ]]; then
+        ln -s "${WORK_ROOT}/${LINK_DIR}" "${LINK_DIR}"
+    fi
+done
+
+set +u
+if command -v module >/dev/null 2>&1; then
+    module purge
+    module load conda/latest
+    module load cuda/12.6 2>/dev/null || module load cuda 2>/dev/null || true
+fi
 
 if [[ ! -d "${WORK_ROOT}/envs/dao_wm" ]]; then
     conda create -y -p "${WORK_ROOT}/envs/dao_wm" python=3.11
@@ -27,12 +42,28 @@ fi
 
 eval "$(conda shell.bash hook)"
 conda activate "${WORK_ROOT}/envs/dao_wm"
+set -u
 
-pip install --upgrade pip uv
-uv pip install torch==2.5.1 torchvision --index-url https://download.pytorch.org/whl/cu124
-uv pip install warp-lang mujoco mujoco-mjx hydra-core pyyaml pyarrow pandas \
-    safetensors transformers accelerate matplotlib seaborn "imageio[ffmpeg]" pytest ruff
-uv pip install mujoco-warp || uv pip install "git+https://github.com/google-deepmind/mujoco_warp.git"
-uv pip install -e .
+# Clean any partial .data wheel staging folders left by interrupted parallel unpacks on network scratch.
+rm -rf "${WORK_ROOT}/envs/dao_wm/lib/python3.11/site-packages/"*.data 2>/dev/null || true
+
+# Skip PyTorch reinstall if CUDA-enabled torch is already present in the environment.
+if ! python -c "import torch; assert torch.version.cuda is not None" >/dev/null 2>&1; then
+    python -m pip install --prefer-binary torch==2.5.1 torchvision --index-url https://download.pytorch.org/whl/cu124
+fi
+
+# Use sequential pip extraction to avoid multi-threaded rmdir lock contention (os error 16) on /scratch4.
+python -m pip install --prefer-binary \
+    warp-lang mujoco mujoco-warp hydra-core pyyaml pyarrow pandas \
+    safetensors matplotlib seaborn "imageio[ffmpeg]" pytest ruff \
+    || (
+        python -m pip install --prefer-binary \
+            warp-lang mujoco hydra-core pyyaml pyarrow pandas \
+            safetensors matplotlib seaborn "imageio[ffmpeg]" pytest ruff
+        python -m pip install --no-build-isolation "git+https://github.com/google-deepmind/mujoco_warp.git"
+    )
+
+python -m pip install --no-build-isolation --no-deps -e .
 
 echo "Unity environment ready at: ${WORK_ROOT}"
+echo "Run 'source .unity_work_root.sh' in your login shell before submitting jobs."

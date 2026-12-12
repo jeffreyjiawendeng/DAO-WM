@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from dao_wm.utils.contracts import (
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from dao_wm.utils.contracts import (  # noqa: E402
     ABLATION_VARIANTS,
     CANONICAL_ABLATION_LABELS,
     CANONICAL_METHOD_LABELS,
@@ -27,7 +32,7 @@ from dao_wm.utils.contracts import (
     get_smoke_root,
     validate_output_write,
 )
-from scripts.phase3_verify import verify_all_runs
+from scripts.phase3_verify import verify_all_runs  # noqa: E402
 
 MAIN_ROW_KEYS: tuple[str, ...] = (
     "daowm",
@@ -1084,7 +1089,12 @@ def run_aggregation_pipeline(
     Returns:
         Dictionary listing `summary_json`, `tables`, and `figures` paths.
     """
-    enforce_hardware_quarantine(mode=mode, output_paths=[out_dir], expected_gpu=expected_gpu)
+    enforce_hardware_quarantine(
+        mode=mode,
+        output_paths=[out_dir],
+        expected_gpu=expected_gpu,
+        require_cuda=False,
+    )
     verified = verify_all_runs(
         manifest_path=manifest_path,
         runs_root=runs_root,
