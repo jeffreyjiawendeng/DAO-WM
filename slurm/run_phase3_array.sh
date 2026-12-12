@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=daowm_p3
-#SBATCH --partition=gpu
+#SBATCH --partition=gpu-preempt
 #SBATCH --gpus=1
 #SBATCH --constraint=l40s
 #SBATCH --cpus-per-task=4

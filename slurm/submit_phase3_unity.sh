@@ -6,9 +6,34 @@ if [[ -f .unity_work_root.sh ]]; then
     source .unity_work_root.sh
 fi
 
-PARTITION="${DAO_WM_PARTITION:-gpu}"
 CONSTRAINT="${DAO_WM_GPU_CONSTRAINT:-l40s}"
 EXPECTED_GPU="${DAO_WM_EXPECTED_GPU:-L40S}"
+if [[ -n "${DAO_WM_PARTITION:-}" ]]; then
+    PARTITION="${DAO_WM_PARTITION}"
+else
+    PARTITION="gpu"
+    if command -v sinfo >/dev/null 2>&1; then
+        FOUND_PART=""
+        for CAND_PART in gpu gpu-preempt gpu-preempt-highvram gpu-long; do
+            if sinfo -h -p "${CAND_PART}" -o "%f" 2>/dev/null | tr ',' '\n' | grep -Fxq "${CONSTRAINT}"; then
+                FOUND_PART="${CAND_PART}"
+                break
+            fi
+        done
+        if [[ -z "${FOUND_PART}" ]]; then
+            while read -r RAW_PART RAW_FEATS; do
+                CLEAN_PART="${RAW_PART%\*}"
+                if printf '%s\n' "${RAW_FEATS}" | tr ',' '\n' | grep -Fxq "${CONSTRAINT}"; then
+                    FOUND_PART="${CLEAN_PART}"
+                    break
+                fi
+            done < <(sinfo -h -o "%P %f" 2>/dev/null || true)
+        fi
+        if [[ -n "${FOUND_PART}" ]]; then
+            PARTITION="${FOUND_PART}"
+        fi
+    fi
+fi
 WORK_ROOT="${DAO_WM_WORK_ROOT:-/scratch3/workspace/${USER}_dao_wm}"
 export DAO_WM_WORK_ROOT="${WORK_ROOT}"
 export DAO_WM_EXPECTED_GPU="${EXPECTED_GPU}"
@@ -20,9 +45,9 @@ for LINK_DIR in logs runs datasets; do
     fi
 done
 
-echo "=== Auditing Unity GPU partition (${PARTITION}) for homogeneous constraint (${CONSTRAINT}) ==="
+echo "=== Selected Unity partition '${PARTITION}' for homogeneous constraint '${CONSTRAINT}' ==="
 if command -v sinfo >/dev/null 2>&1; then
-    sinfo -p "${PARTITION}" -o "%P %G %f %m %D"
+    sinfo -p "${PARTITION}" -o "%P %G %f %m %D" | grep -iE "PARTITION|${CONSTRAINT}" || sinfo -p "${PARTITION}" -o "%P %G %f %m %D"
 fi
 
 ENV_BOOTSTRAP="set -euo pipefail; [[ -f .unity_work_root.sh ]] && source .unity_work_root.sh; set +u; if command -v module >/dev/null 2>&1; then module purge; module load conda/latest; module load cuda/12.6 2>/dev/null || module load cuda 2>/dev/null || true; elif [[ -f ~/.bashrc ]]; then source ~/.bashrc || true; fi; if command -v conda >/dev/null 2>&1; then eval \"\$(conda shell.bash hook)\"; if [[ -d '${WORK_ROOT}/envs/dao_wm' ]]; then conda activate '${WORK_ROOT}/envs/dao_wm'; else conda activate '${DAO_WM_CONDA_ENV:-daowm}'; fi; fi; set -u; export MUJOCO_GL=egl; export PYTHONPATH=\"\${PWD}:\${PYTHONPATH:-}\""

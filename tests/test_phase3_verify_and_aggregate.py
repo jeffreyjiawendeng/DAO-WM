@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -10,21 +11,30 @@ import numpy as np
 import pytest
 import torch
 
-from dao_wm.baselines.bc_chunk_trainer import ResidualMLPChunkPolicy
-from dao_wm.models.actor_critic import GaussianPPOActorCritic, ResidualBallisticActor
-from dao_wm.utils.contracts import (
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+if str(_REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
+
+from dao_wm.baselines.bc_chunk_trainer import ResidualMLPChunkPolicy  # noqa: E402
+from dao_wm.models.actor_critic import (  # noqa: E402
+    GaussianPPOActorCritic,
+    ResidualBallisticActor,
+)
+from dao_wm.utils.contracts import (  # noqa: E402
     EVAL_POINTS_PER_RUN,
     EVAL_REGIMES,
     MANIFEST_TOTAL_JOBS,
     load_and_validate_manifest,
 )
-from scripts.phase3_aggregate import (
+from scripts.phase3_aggregate import (  # noqa: E402
     compute_five_seed_stats,
     compute_iqm,
     run_aggregation_pipeline,
 )
-from scripts.phase3_manifest import generate_manifest_file
-from scripts.phase3_verify import verify_all_runs
+from scripts.phase3_manifest import generate_manifest_file  # noqa: E402
+from scripts.phase3_verify import verify_all_runs  # noqa: E402
 
 
 def _populate_synthetic_270_runs(

@@ -63,6 +63,10 @@ python -m pip install --prefer-binary \
         python -m pip install --no-build-isolation "git+https://github.com/google-deepmind/mujoco_warp.git"
     )
 
+# Remove stray optional packages (e.g. kernels/mujoco-mjx) whose broken setuptools entry points
+# block editable metadata generation when huggingface_hub or jax are not installed.
+python -m pip uninstall -y kernels mujoco-mjx >/dev/null 2>&1 || true
+
 python -m pip install --no-build-isolation --no-deps -e .
 
 echo "Unity environment ready at: ${WORK_ROOT}"
